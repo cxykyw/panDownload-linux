@@ -17,7 +17,7 @@ DB = os.path.join(DATA_DIR, 'gezi-nas.sqlite3')
 SCHEMA = '''CREATE TABLE IF NOT EXISTS tasks (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, url TEXT NOT NULL,
  path TEXT NOT NULL, size INTEGER DEFAULT 0, done INTEGER DEFAULT 0, status TEXT NOT NULL,
- error TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+ error TEXT DEFAULT '', request_headers TEXT DEFAULT '{}', created_at REAL NOT NULL, updated_at REAL NOT NULL
 );'''
 CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
 DEFAULT_CREDENTIALS = {
@@ -67,7 +67,10 @@ CONFIG = load_config()
 def db():
     c = sqlite3.connect(DB, timeout=30)
     c.row_factory = sqlite3.Row
-    c.execute(SCHEMA); c.commit(); return c
+    c.execute(SCHEMA); c.commit()
+    try: c.execute("ALTER TABLE tasks ADD COLUMN request_headers TEXT DEFAULT '{}'" ); c.commit()
+    except sqlite3.OperationalError: pass
+    return c
 
 def safe_name(name):
     name = Path(str(name or '')).name
@@ -120,7 +123,12 @@ class DownloadManager:
         self.stop = threading.Event(); self.wake = threading.Event(); self.lock = threading.Lock(); self.active = {}
         threading.Thread(target=self.loop, daemon=True).start()
     def add(self, task):
-        with db() as c: c.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', task)
+        """task 12 元组：tid,name,provider,url,path,size,done,status,error,headers_json,created,updated。
+        用显式列名插入：旧库经 ALTER 补列后列序与新建库不同，按位置插入会错位。"""
+        tid,name,provider,url,path,size,done,status,error,hjson,created,updated = task
+        with db() as c:
+            c.execute('INSERT INTO tasks (id,name,provider,url,path,size,done,status,error,request_headers,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                      (tid,name,provider,url,path,size,done,status,error,hjson,created,updated))
         self.wake.set()
     def cancel(self, tid):
         with self.lock:
@@ -166,7 +174,11 @@ class DownloadManager:
             for attempt in range(3):
                 try:
                     existing = os.path.getsize(part) if os.path.exists(part) else 0
-                    headers = {'Range': 'bytes=%d-' % existing} if existing else {}
+                    dl_headers = {}
+                    try: dl_headers = json.loads(str(row['request_headers'] or '{}'))
+                    except (KeyError, ValueError, TypeError): dl_headers = {}
+                    headers = dict(dl_headers)
+                    if existing: headers['Range'] = 'bytes=%d-' % existing
                     req = Request(row['url'], headers=headers, method='GET')
                     with urlopen(req, timeout=60) as r:
                         if existing and r.status == 416:
@@ -240,10 +252,13 @@ class Handler(BaseHTTPRequestHandler):
             try: body = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             except Exception: self.send_json({'error':'invalid json'},400); return
             try:
-                url = get_direct(body.get('provider',''), body, CONFIG.get('credentials', {}))
+                provider = body.get('provider','')
+                if provider in CONFIG.get('providers', {}) and not CONFIG['providers'][provider].get('enabled', True):
+                    self.send_json({'error':'provider disabled','provider':provider},409); return
+                url, dl_headers = get_direct(provider, body, CONFIG.get('credentials', {}))
                 name = safe_name(body.get('name') or body.get('fid') or 'download.bin')
                 tid = uuid.uuid4().hex; now = time.time(); dest = os.path.join(DOWNLOAD_DIR, name)
-                MANAGER.add((tid, name, body.get('provider','direct'), url, dest, 0, 0, 'queued', '', now, now))
+                MANAGER.add((tid, name, provider, url, dest, 0, 0, 'queued', '', json.dumps(dl_headers), now, now))
                 self.send_json({'id': tid, 'status': 'queued'}, 201); return
             except ProviderError as e: self.send_json({'error': str(e)}, 502); return
         if path.startswith('/api/tasks/') and path.endswith('/cancel'):
@@ -273,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
         if provider in CONFIG.get('providers', {}) and not CONFIG['providers'][provider].get('enabled', True):
             self.send_json({'error':'provider disabled','provider':provider}, 409); return
         tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
-        MANAGER.add((tid,name,provider,url,path,0,0,'queued','',now,now)); self.send_json({'id':tid,'status':'queued'},201)
+        MANAGER.add((tid,name,provider,url,path,0,0,'queued','','{}',now,now)); self.send_json({'id':tid,'status':'queued'},201)
 
     def do_DELETE(self):
         path = urlparse(self.path).path

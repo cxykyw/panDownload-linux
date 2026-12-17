@@ -39,13 +39,21 @@ def _items(data, keys=('list','items','files')):
 def _entry(item):
     return {'fid': str(item.get('fid') or item.get('file_id') or item.get('id') or ''), 'name': item.get('file_name') or item.get('name') or '', 'size': int(item.get('size') or 0), 'is_dir': bool(item.get('dir') or item.get('is_dir') or item.get('file_type') == 0), 'token': item.get('share_fid_token') or item.get('file_token') or item.get('token') or ''}
 
-def _quark_or_uc(provider, share_id, passcode, parent, cred):
+UA_QUARK = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'
+UA_UC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'
+
+def _quark_uc_headers(provider, cred):
     if provider == 'uc':
-        base = 'https://pc-api.uc.cn'; headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'}
+        headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': UA_UC}
     else:
-        base = 'https://drive-pc.quark.cn'; headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'}
+        headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': UA_QUARK}
     cookie = cred.get('cookie','')
     if cookie: headers['Cookie'] = cookie
+    return headers
+
+def _quark_or_uc(provider, share_id, passcode, parent, cred):
+    base = 'https://pc-api.uc.cn' if provider == 'uc' else 'https://drive-pc.quark.cn'
+    headers = _quark_uc_headers(provider, cred)
     token = _post(base + '/1/clouddrive/share/sharepage/token', {'pwd_id': share_id, 'passcode': passcode or ''}, headers).get('data', {}).get('stoken', '')
     if not token: raise ProviderError('未取得分享凭证')
     query = {'pwd_id': share_id, 'stoken': token, 'pdir_fid': parent or '0', '_page': '1', '_size': '100', '_fetch_total': '1', 'ver': '2'}
@@ -88,23 +96,41 @@ def list_share(provider, share_id, passcode, parent, credentials):
     raise ProviderError('不支持的 provider')
 
 def get_direct(provider, entry, credentials):
-    if entry.get('direct_url'): return entry['direct_url']
+    """返回 (url, headers)：headers 是下载该直链必须携带的请求头（UA/Cookie 等）。"""
+    if entry.get('direct_url'): return entry['direct_url'], {}
     if provider in ('quark','uc'):
-        if provider == 'uc':
-            base = 'https://pc-api.uc.cn'; headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'}
-        else:
-            base = 'https://drive-pc.quark.cn'; headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'}
-        cookie = credentials.get(provider,{}).get('cookie','')
-        if cookie: headers['Cookie'] = cookie
+        base = 'https://pc-api.uc.cn' if provider == 'uc' else 'https://drive-pc.quark.cn'
+        cred = credentials.get(provider,{})
+        headers = _quark_uc_headers(provider, cred)
         body = {'fids': [entry['fid']], 'fids_token': [entry.get('token','')], 'pwd_id': entry['share_id'], 'stoken': entry.get('stoken','')}
         data = _post(base + '/1/clouddrive/file/download', body, headers)
+        # 下载头与取链头同族（UA+Cookie），CDN 校验客户端身份一致性
+        dl_headers = {'User-Agent': headers['User-Agent']}
+        if cred.get('cookie',''): dl_headers['Cookie'] = cred['cookie']
         values = _items(data, ('download_url','urls','list','items'))
-        if isinstance(data.get('data'), dict) and data['data'].get('download_url'): return data['data']['download_url']
+        if isinstance(data.get('data'), dict) and data['data'].get('download_url'):
+            return data['data']['download_url'], dl_headers
         for x in values:
-            if isinstance(x, str): return x
-            if isinstance(x, dict) and (x.get('download_url') or x.get('url')): return x.get('download_url') or x.get('url')
+            if isinstance(x, str): return x, dl_headers
+            if isinstance(x, dict) and (x.get('download_url') or x.get('url')):
+                return x.get('download_url') or x.get('url'), dl_headers
+        raise ProviderError('未取得夸克/UC 分享直链')
     if provider == 'aliyun':
         c = credentials.get(provider,{})
         data = _post('https://api.aliyundrive.com/v2/file/get_share_link_download_url', {'share_id': entry['share_id'], 'file_id': entry['fid'], 'expire_sec': 14400}, {'Authorization':'Bearer '+c.get('access_token',''),'x-share-token':entry.get('share_token','')})
-        return data.get('url') or data.get('download_url')
-    raise ProviderError('暂未取得该文件直链')
+        url = data.get('url') or data.get('download_url')
+        if url: return url, {}
+        raise ProviderError('未取得阿里分享直链')
+    if provider == 'xunlei':
+        c = credentials.get(provider,{})
+        headers = {'Authorization': 'Bearer ' + c.get('pan_token','')}
+        params = {'share_id': entry['share_id'], 'device_id': c.get('device_id',''), 'client_id': 'Xqp0kJBXWhwaTpB6'}
+        if entry.get('pass_code_token'): params['pass_code_token'] = entry['pass_code_token']
+        data = _get('https://api-pan.xunlei.com/drive/v1/files/' + entry['fid'], params, headers)
+        url = data.get('web_content_link') or ''
+        if not url:
+            for m in (data.get('medias') or []):
+                if isinstance(m, dict) and m.get('link',{}).get('url'): url = m['link']['url']; break
+        if url: return url, {}
+        raise ProviderError('未取得迅雷分享直链')
+    raise ProviderError('不支持的 provider: %s' % provider)
