@@ -1165,7 +1165,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 NAS 任务并发与生命周期操作
+
+
+---
+
+## 2026-12-17 NAS 四家凭证配置与脱敏读取
+
+**现象**：NAS 配置只有 provider 开关，没有夸克、UC、阿里、迅雷的统一凭证字段；配置 GET 若直接扩展凭证会有回显风险。
+
+**改法**：新增四家凭证结构，支持 Cookie、refresh/access token、设备字段持久化；`GET /api/config` 只返回掩码，`POST /api/config` 忽略掩码回写，配置原子保存到 `/data/config.json`。
+
+**验收结果**：验收：未验证。四家字段写入、磁盘原值、接口掩码、配置重读、provider 列表和健康接口实测通过；Python 语法检查通过。
+
+**什么没验证**：凭证当前仍为配置文件原值保存，尚未接入加密保护；provider 尚未使用这些凭证完成真实登录、取链和下载；Docker 构建、飞牛 OS 实机验证仍未完成。
 
 **现象**：`max_concurrent` 只保存没有生效，Web 端缺少取消/删除任务操作。
 

@@ -26,8 +26,8 @@ curl http://NAS_IP:18080/health
 - `POST /api/tasks/{id}/cancel`：取消 queued/downloading 任务，保留 `.part` 文件
 - `DELETE /api/tasks/{id}`：删除任务记录及其最终文件/`.part` 文件
 - `GET /api/share/parse?url=...`：解析分享链接、分享 ID、提取码和子目录
-- `GET /api/config`：读取 NAS 配置
-- `POST /api/config`：保存 `max_concurrent` 与四家 provider 开关，配置落盘到 `/data/config.json`
+- `GET /api/config`：读取配置；凭证字段只返回掩码
+- `POST /api/config`：保存并发数、四家 provider 开关和凭证字段；凭证保存到 `/data/config.json`
 
 ## 与上游核心的关系
 

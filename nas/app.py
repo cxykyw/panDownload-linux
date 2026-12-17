@@ -18,9 +18,13 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS tasks (
  error TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
 );'''
 CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
+DEFAULT_CREDENTIALS = {
+    'quark': {'cookie': ''}, 'uc': {'cookie': ''},
+    'aliyun': {'refresh_token': '', 'access_token': '', 'device_id': '', 'device_private_key': ''},
+    'xunlei': {'pan_token': '', 'captcha_token': '', 'device_id': ''}}
 DEFAULT_CONFIG = {'max_concurrent': 1, 'download_dir': DOWNLOAD_DIR, 'providers': {
     'quark': {'enabled': True}, 'uc': {'enabled': True},
-    'aliyun': {'enabled': True}, 'xunlei': {'enabled': True}}}
+    'aliyun': {'enabled': True}, 'xunlei': {'enabled': True}}, 'credentials': DEFAULT_CREDENTIALS}
 
 def load_config():
     try:
@@ -33,6 +37,16 @@ def save_config(value):
     tmp = CONFIG_FILE + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f: json.dump(value, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_FILE)
+
+def mask_secret(value):
+    value = str(value or '')
+    return ('*' * max(0, len(value) - 4) + value[-4:]) if value else ''
+
+def public_config():
+    value = dict(CONFIG)
+    value['credentials'] = {provider: {key: mask_secret(item) for key, item in fields.items()}
+                            for provider, fields in CONFIG.get('credentials', {}).items()}
+    return value
 
 CONFIG = load_config()
 
@@ -171,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html'):
             raw=HTML.encode(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
         if path == '/health': self.send_json({'status':'ok','service':'gezi-nas','db':DB,'download_dir':DOWNLOAD_DIR,'providers':list(CONFIG.get('providers', {}).keys())}); return
+        if path == '/api/config': self.send_json(public_config()); return
         if path == '/api/providers':
             names = {'quark':'夸克网盘','uc':'UC网盘','aliyun':'阿里云盘','xunlei':'迅雷云盘'}
             self.send_json([{'id': k, 'name': names[k], 'enabled': CONFIG.get('providers', {}).get(k, {}).get('enabled', True), 'capabilities': {'share_parse': True, 'direct_download': True, 'login': False}} for k in names]); return
@@ -192,8 +207,17 @@ class Handler(BaseHTTPRequestHandler):
             try: value = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             except Exception: self.send_json({'error':'invalid json'},400); return
             if not isinstance(value, dict): self.send_json({'error':'config must be an object'},400); return
-            CONFIG.update({k: value[k] for k in ('max_concurrent','providers') if k in value})
-            save_config(CONFIG); self.send_json(CONFIG); return
+            if 'max_concurrent' in value:
+                try: CONFIG['max_concurrent'] = max(1, min(16, int(value['max_concurrent'])))
+                except (TypeError, ValueError): self.send_json({'error':'max_concurrent must be an integer'},400); return
+            if isinstance(value.get('providers'), dict): CONFIG['providers'] = value['providers']
+            if isinstance(value.get('credentials'), dict):
+                for provider, fields in value['credentials'].items():
+                    if provider in DEFAULT_CREDENTIALS and isinstance(fields, dict):
+                        for key, item in fields.items():
+                            if key in DEFAULT_CREDENTIALS[provider] and item not in ('', None) and not str(item).startswith('*'):
+                                CONFIG.setdefault('credentials', {}).setdefault(provider, {})[key] = str(item)
+            save_config(CONFIG); self.send_json(public_config()); return
         if path != '/api/tasks': self.send_json({'error':'not found'},404); return
         try: body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
         except Exception: self.send_json({'error':'invalid json'},400); return
