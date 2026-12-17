@@ -4,6 +4,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 DATA_DIR = os.environ.get('DATA_DIR', '/data')
 DOWNLOAD_DIR = os.environ.get('DOWNLOAD_DIR', '/downloads')
@@ -160,24 +161,39 @@ class DownloadManager:
         tid, path = row['id'], row['path']; part = path + '.part'
         with db() as c: c.execute("UPDATE tasks SET status='downloading',updated_at=? WHERE id=?", (time.time(), tid))
         try:
-            existing = os.path.getsize(part) if os.path.exists(part) else 0
-            headers = {'Range': 'bytes=%d-' % existing} if existing else {}
-            req = Request(row['url'], headers=headers, method='GET')
-            with urlopen(req, timeout=60) as r:
-                total = int(r.headers.get('Content-Range','').split('/')[-1]) if r.headers.get('Content-Range') else existing + int(r.headers.get('Content-Length','0') or 0)
-                mode = 'ab' if existing and r.status == 206 else 'wb'
-                if mode == 'wb': existing = 0
-                with open(part, mode) as f:
-                    done = existing
-                    while True:
-                        if cancel_event.is_set(): raise InterruptedError('task cancelled')
-                        b = r.read(1024 * 1024)
-                        if not b: break
-                        f.write(b); done += len(b)
-                        with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
-            if cancel_event.is_set(): raise InterruptedError('task cancelled')
-            os.replace(part, path)
-            with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',updated_at=? WHERE id=?", (total, total, time.time(), tid))
+            last_error = ''
+            for attempt in range(3):
+                try:
+                    existing = os.path.getsize(part) if os.path.exists(part) else 0
+                    headers = {'Range': 'bytes=%d-' % existing} if existing else {}
+                    req = Request(row['url'], headers=headers, method='GET')
+                    with urlopen(req, timeout=60) as r:
+                        if existing and r.status == 416:
+                            os.remove(part); existing = 0
+                            req = Request(row['url'], method='GET')
+                            r = urlopen(req, timeout=60)
+                        total_header = r.headers.get('Content-Range')
+                        total = int(total_header.split('/')[-1]) if total_header else existing + int(r.headers.get('Content-Length','0') or 0)
+                        mode = 'ab' if existing and r.status == 206 else 'wb'
+                        if mode == 'wb': existing = 0
+                        with r:
+                            with open(part, mode) as f:
+                                done = existing
+                                while True:
+                                    if cancel_event.is_set(): raise InterruptedError('task cancelled')
+                                    b = r.read(1024 * 1024)
+                                    if not b: break
+                                    f.write(b); done += len(b)
+                                    with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
+                    if cancel_event.is_set(): raise InterruptedError('task cancelled')
+                    os.replace(part, path)
+                    with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',error='',updated_at=? WHERE id=?", (total, total, time.time(), tid))
+                    return
+                except InterruptedError: raise
+                except (HTTPError, URLError, TimeoutError, OSError) as e:
+                    last_error = str(e)[:500]
+                    if attempt < 2: time.sleep(0.5 * (2 ** attempt))
+            raise RuntimeError(last_error or 'download failed')
         except InterruptedError:
             with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
         except Exception as e:
@@ -236,6 +252,8 @@ class Handler(BaseHTTPRequestHandler):
         url=str(body.get('url','')).strip(); name=safe_name(body.get('name') or url.rsplit('/',1)[-1].split('?')[0] or 'download.bin')
         if not re.match(r'^https?://',url): self.send_json({'error':'url must start with http:// or https://'},400); return
         provider=body.get('provider') or 'auto'; provider=provider_for(url) if provider == 'auto' else provider
+        if provider in CONFIG.get('providers', {}) and not CONFIG['providers'][provider].get('enabled', True):
+            self.send_json({'error':'provider disabled','provider':provider}, 409); return
         tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
         MANAGER.add((tid,name,provider,url,path,0,0,'queued','',now,now)); self.send_json({'id':tid,'status':'queued'},201)
 
