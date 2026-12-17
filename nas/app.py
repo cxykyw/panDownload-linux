@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json, os, re, sqlite3, threading, time, uuid
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -16,6 +17,24 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS tasks (
  path TEXT NOT NULL, size INTEGER DEFAULT 0, done INTEGER DEFAULT 0, status TEXT NOT NULL,
  error TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
 );'''
+CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
+DEFAULT_CONFIG = {'max_concurrent': 1, 'download_dir': DOWNLOAD_DIR, 'providers': {
+    'quark': {'enabled': True}, 'uc': {'enabled': True},
+    'aliyun': {'enabled': True}, 'xunlei': {'enabled': True}}}
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding='utf-8') as f: value = json.load(f)
+        return value if isinstance(value, dict) else dict(DEFAULT_CONFIG)
+    except (OSError, ValueError):
+        return dict(DEFAULT_CONFIG)
+
+def save_config(value):
+    tmp = CONFIG_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f: json.dump(value, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+CONFIG = load_config()
 
 def db():
     c = sqlite3.connect(DB, timeout=30)
@@ -23,6 +42,7 @@ def db():
     c.execute(SCHEMA); c.commit(); return c
 
 def safe_name(name):
+    name = Path(str(name or '')).name
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', name).strip('. ')
     return name[:180] or 'download.bin'
 
@@ -44,6 +64,8 @@ class DownloadManager:
         with db() as c: c.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', task)
         self.wake.set()
     def loop(self):
+        with db() as c:
+            c.execute("UPDATE tasks SET status='queued',updated_at=? WHERE status='downloading'", (time.time(),))
         while not self.stop.is_set():
             row = None
             with db() as c: row = c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
@@ -84,13 +106,21 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path in ('/','/index.html'):
             raw=HTML.encode(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
-        if path == '/health': self.send_json({'status':'ok','service':'gezi-nas','db':DB,'download_dir':DOWNLOAD_DIR}); return
+        if path == '/health': self.send_json({'status':'ok','service':'gezi-nas','db':DB,'download_dir':DOWNLOAD_DIR,'providers':list(CONFIG.get('providers', {}).keys())}); return
+        if path == '/api/config': self.send_json(CONFIG); return
         if path == '/api/tasks':
             with db() as c: rows=c.execute('SELECT * FROM tasks ORDER BY created_at DESC').fetchall()
             self.send_json([task_json(x) for x in rows]); return
         self.send_json({'error':'not found'},404)
     def do_POST(self):
-        if urlparse(self.path).path != '/api/tasks': self.send_json({'error':'not found'},404); return
+        path = urlparse(self.path).path
+        if path == '/api/config':
+            try: value = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
+            except Exception: self.send_json({'error':'invalid json'},400); return
+            if not isinstance(value, dict): self.send_json({'error':'config must be an object'},400); return
+            CONFIG.update({k: value[k] for k in ('max_concurrent','providers') if k in value})
+            save_config(CONFIG); self.send_json(CONFIG); return
+        if path != '/api/tasks': self.send_json({'error':'not found'},404); return
         try: body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
         except Exception: self.send_json({'error':'invalid json'},400); return
         url=str(body.get('url','')).strip(); name=safe_name(body.get('name') or url.rsplit('/',1)[-1].split('?')[0] or 'download.bin')

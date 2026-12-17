@@ -1169,5 +1169,16 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 **验收结果**：验收：未验证。Python 黑盒已实测：健康接口 200、POST 创建任务 201、任务完成、2,097,152 字节文件落盘；`git diff --check` 和文件检查通过。
 
-**什么没验证**：Docker 构建因当前 dsh 用户无 Docker socket 权限未执行；四家网盘登录、分享解析、取链和真实 NAS 网络下载未验证；上游 net48 provider 尚未迁移到 Linux runtime。
 
+
+---
+
+## 2026-12-17 NAS 宿主持久化与重启恢复
+
+**现象**：第一版任务服务缺少配置接口，容器重启后 `downloading` 任务不会重新排队，文件名存在路径穿越边界。
+
+**改法**：新增原子配置文件 `/data/config.json` 与 `/api/config`；启动时将中断任务恢复为 queued；文件名强制取 basename 并过滤非法字符。
+
+**验收结果**：验收：未验证。已实测配置保存、进程重启后读取配置、非法 URL 返回 400、路径穿越文件名被限制在下载目录、任务完成和文件落盘；语法及 `git diff --check` 通过。
+
+**什么没验证**：Docker 构建因当前 dsh 用户无 Docker socket 权限未执行；四家网盘登录、分享解析、取链和真实 NAS 网络下载未验证；上游 net48 provider 尚未迁移到 Linux runtime。
