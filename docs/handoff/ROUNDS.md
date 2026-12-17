@@ -1177,7 +1177,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 直链下载重试与 provider 开关校验
+
+
+---
+
+## 2026-12-17 fnOS 容器运行用户与健康检查
+
+**现象**：Dockerfile 默认 root，Compose 没有声明 healthcheck，飞牛挂载目录 UID/GID 不一致时缺少说明。
+
+**改法**：镜像内新增 UID/GID 1000 的 `gezi` 用户并以非 root 运行；Compose 增加健康检查、start_period 和可覆盖的 `PUID/PGID`；部署说明补充挂载目录权限要求。
+
+**验收结果**：验收：未验证。`docker compose config` 渲染通过，Dockerfile/Compose 静态断言通过，服务 `/health` 黑盒通过。
+
+**什么没验证**：Docker 镜像实际 build/run 仍受当前 dsh 用户无 Docker socket 权限影响；飞牛 OS 实机挂载权限和四家真实 provider 仍未验证。
 
 **现象**：临时 HTTP 错误会直接失败，关闭 provider 仍能创建任务，断点范围失效缺少回退路径。
 

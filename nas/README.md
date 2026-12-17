@@ -16,7 +16,7 @@ docker compose up -d --build
 curl http://NAS_IP:18080/health
 ```
 
-浏览器打开 `http://NAS_IP:18080`。
+如挂载目录由飞牛创建且不是 UID 1000，请在 Compose 环境中设置 `PUID`、`PGID`，并确保对应目录对该 UID/GID 可读写。容器默认以 UID/GID 1000 运行，不使用 root。
 
 ## 当前 API
 
