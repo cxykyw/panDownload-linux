@@ -1181,7 +1181,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 fnOS 容器运行用户与健康检查
+
+
+---
+
+## 2026-12-17 Docker 实际构建与容器健康验收
+
+**现象**：Docker Hub Python 基础镜像经 fnOS 镜像源返回 401，之前只能做 Compose 静态检查；权限补齐后需要真实 build/run。
+
+**改法**：dsh 通过 admin 授权加入 docker 组；Dockerfile 改用本机已有的 `alpine:3.20`，在镜像内安装 Python3，保留非 root 用户和 healthcheck。
+
+**验收结果**：验收：真机通过。`docker compose build --no-cache` 成功；容器 `gezi-nas` 启动成功；Docker health 状态稳定为 `healthy`；容器内 `/health`、四家 provider 列表、分享解析和非法任务校验均通过。
+
+**什么没验证**：四家真实登录、换 token、目录列举、取链、阿里/迅雷转存和真实网盘下载仍未迁移；凭证仍是配置文件原值保存并由 API 脱敏返回。
 
 **现象**：Dockerfile 默认 root，Compose 没有声明 healthcheck，飞牛挂载目录 UID/GID 不一致时缺少说明。
 
