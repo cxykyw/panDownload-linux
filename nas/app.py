@@ -88,20 +88,49 @@ def task_json(row):
     return d
 
 class DownloadManager:
-    def __init__(self): self.stop = threading.Event(); self.wake = threading.Event(); threading.Thread(target=self.loop, daemon=True).start()
+    def __init__(self):
+        self.stop = threading.Event(); self.wake = threading.Event(); self.lock = threading.Lock(); self.active = {}
+        threading.Thread(target=self.loop, daemon=True).start()
     def add(self, task):
         with db() as c: c.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', task)
         self.wake.set()
+    def cancel(self, tid):
+        with self.lock:
+            event = self.active.get(tid)
+            if event: event.set()
+        with db() as c:
+            row = c.execute('SELECT status FROM tasks WHERE id=?', (tid,)).fetchone()
+            if not row: return False
+            if row['status'] in ('queued', 'failed'):
+                c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
+            elif row['status'] == 'downloading' and not event:
+                c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
+        self.wake.set(); return True
+    def delete(self, tid):
+        self.cancel(tid)
+        with db() as c:
+            row = c.execute('SELECT path FROM tasks WHERE id=?', (tid,)).fetchone()
+            if not row: return False
+            for path in (row['path'], row['path'] + '.part'):
+                try: os.remove(path)
+                except FileNotFoundError: pass
+            c.execute('DELETE FROM tasks WHERE id=?', (tid,))
+        return True
     def loop(self):
         with db() as c:
             c.execute("UPDATE tasks SET status='queued',updated_at=? WHERE status='downloading'", (time.time(),))
         while not self.stop.is_set():
-            row = None
-            with db() as c: row = c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
-            if row:
-                self.run(row); continue
-            self.wake.wait(1); self.wake.clear()
-    def run(self, row):
+            limit = max(1, min(16, int(CONFIG.get('max_concurrent', 1) or 1)))
+            with self.lock: active_ids = set(self.active)
+            slots = limit - len(active_ids)
+            if slots > 0:
+                with db() as c: rows = c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created_at LIMIT ?", (slots,)).fetchall()
+                for row in rows:
+                    event = threading.Event()
+                    with self.lock: self.active[row['id']] = event
+                    threading.Thread(target=self.run, args=(row, event), daemon=True).start()
+            self.wake.wait(.25); self.wake.clear()
+    def run(self, row, cancel_event):
         tid, path = row['id'], row['path']; part = path + '.part'
         with db() as c: c.execute("UPDATE tasks SET status='downloading',updated_at=? WHERE id=?", (time.time(), tid))
         try:
@@ -115,18 +144,24 @@ class DownloadManager:
                 with open(part, mode) as f:
                     done = existing
                     while True:
+                        if cancel_event.is_set(): raise InterruptedError('task cancelled')
                         b = r.read(1024 * 1024)
                         if not b: break
                         f.write(b); done += len(b)
                         with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
+            if cancel_event.is_set(): raise InterruptedError('task cancelled')
             os.replace(part, path)
             with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',updated_at=? WHERE id=?", (total, total, time.time(), tid))
+        except InterruptedError:
+            with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
         except Exception as e:
             with db() as c: c.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (str(e)[:500], time.time(), tid))
+        finally:
+            with self.lock: self.active.pop(tid, None)
 
 MANAGER = DownloadManager()
 
-HTML = '''<!doctype html><meta charset=utf-8><title>鸽子下载 NAS</title><style>body{font:14px system-ui;max-width:1100px;margin:32px auto;background:#f5f7fb;color:#172033}section{background:white;padding:20px;border-radius:14px;margin:14px 0;box-shadow:0 2px 12px #0001}input,select,button{padding:10px;margin:4px;border:1px solid #ccd3df;border-radius:8px}button{background:#315efb;color:#fff;border:0}table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}.bar{background:#e9edf5;border-radius:6px}.bar i{display:block;background:#315efb;height:8px;border-radius:6px}</style><h1>鸽子下载 · NAS版</h1><section><h3>添加下载任务</h3><form id=f><input id=u required style="width:60%" placeholder="直链 URL"><input id=n placeholder="文件名（可选）"><select id=p><option value=auto>自动识别</option><option>quark</option><option>uc</option><option>aliyun</option><option>xunlei</option><option>direct</option></select><button>开始下载</button></form><small>分享链接解析和账号取链接口正在按四家 provider 接入；当前可直接下载已取得的直链。</small></section><section><h3>任务列表</h3><table><thead><tr><th>文件</th><th>网盘</th><th>进度</th><th>状态</th><th>错误</th></tr></thead><tbody id=t></tbody></table></section><script>async function load(){let a=await fetch('/api/tasks').then(r=>r.json());t.innerHTML=a.map(x=>`<tr><td>${x.name}</td><td>${x.provider}</td><td><div class=bar><i style="width:${x.percent}%"></i></div>${x.percent}%</td><td>${x.status}</td><td>${x.error||''}</td></tr>`).join('')}f.onsubmit=async e=>{e.preventDefault();await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u.value,name:n.value,provider:p.value})});u.value='';n.value='';load()};load();setInterval(load,1500)</script>'''
+HTML = '''<!doctype html><meta charset=utf-8><title>鸽子下载 NAS</title><style>body{font:14px system-ui;max-width:1100px;margin:32px auto;background:#f5f7fb;color:#172033}section{background:white;padding:20px;border-radius:14px;margin:14px 0;box-shadow:0 2px 12px #0001}input,select,button{padding:10px;margin:4px;border:1px solid #ccd3df;border-radius:8px}button{background:#315efb;color:#fff;border:0}table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}.bar{background:#e9edf5;border-radius:6px}.bar i{display:block;background:#315efb;height:8px;border-radius:6px}</style><h1>鸽子下载 · NAS版</h1><section><h3>添加下载任务</h3><form id=f><input id=u required style="width:60%" placeholder="直链 URL"><input id=n placeholder="文件名（可选）"><select id=p><option value=auto>自动识别</option><option>quark</option><option>uc</option><option>aliyun</option><option>xunlei</option><option>direct</option></select><button>开始下载</button></form><small>分享链接解析和账号取链接口正在按四家 provider 接入；当前可直接下载已取得的直链。</small></section><section><h3>任务列表</h3><table><thead><tr><th>文件</th><th>网盘</th><th>进度</th><th>状态</th><th>错误</th></tr></thead><tbody id=t></tbody></table></section><script>async function load(){let a=await fetch('/api/tasks').then(r=>r.json());t.innerHTML=a.map(x=>`<tr><td>${x.name}</td><td>${x.provider}</td><td><div class=bar><i style="width:${x.percent}%"></i></div>${x.percent}%</td><td>${x.status}</td><td>${x.error||''}</td><td>${x.status==='downloading'||x.status==='queued'?`<button onclick="cancelTask('${x.id}')">取消</button>`:''}<button onclick="deleteTask('${x.id}')">删除</button></td></tr>`).join('')}async function cancelTask(id){await fetch('/api/tasks/'+id+'/cancel',{method:'POST'});load()}async function deleteTask(id){await fetch('/api/tasks/'+id,{method:'DELETE'});load()}f.onsubmit=async e=>{e.preventDefault();await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u.value,name:n.value,provider:p.value})});u.value='';n.value='';load()};load();setInterval(load,1500)</script>'''
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, data, code=200):
@@ -150,6 +185,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({'error':'not found'},404)
     def do_POST(self):
         path = urlparse(self.path).path
+        if path.startswith('/api/tasks/') and path.endswith('/cancel'):
+            tid = path.split('/')[3]
+            self.send_json({'id': tid, 'cancelled': MANAGER.cancel(tid)}); return
         if path == '/api/config':
             try: value = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             except Exception: self.send_json({'error':'invalid json'},400); return
@@ -164,6 +202,13 @@ class Handler(BaseHTTPRequestHandler):
         provider=body.get('provider') or 'auto'; provider=provider_for(url) if provider == 'auto' else provider
         tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
         MANAGER.add((tid,name,provider,url,path,0,0,'queued','',now,now)); self.send_json({'id':tid,'status':'queued'},201)
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if path.startswith('/api/tasks/'):
+            tid = path.split('/')[3]
+            self.send_json({'id': tid, 'deleted': MANAGER.delete(tid)}); return
+        self.send_json({'error':'not found'},404)
 
 if __name__ == '__main__':
     print('GeZi NAS listening on :%d' % PORT, flush=True)

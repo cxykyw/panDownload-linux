@@ -1161,7 +1161,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 四家分享链接解析入口
+
+
+---
+
+## 2026-12-17 NAS 任务并发与生命周期操作
+
+**现象**：`max_concurrent` 只保存没有生效，Web 端缺少取消/删除任务操作。
+
+**改法**：下载管理器改为按配置启动 worker；新增 `/api/tasks/{id}/cancel`、`DELETE /api/tasks/{id}`；取消保留 `.part`，删除清理记录与文件；首页增加取消/删除按钮。
+
+**验收结果**：验收：未验证。两个本地延迟 HTTP 任务实测同时进入 downloading；取消进入 cancelled；删除清理任务记录；健康接口通过；Python 语法检查通过。
+
+**什么没验证**：四家 provider 真实取链与下载未验证；Docker 构建和飞牛 OS 实机部署仍未验证；多进程/多实例共享 SQLite 未验证。
 
 **现象**：NAS 宿主只能接收直链，Web/API 没有四家网盘统一的分享识别入口。
 
