@@ -23,6 +23,8 @@ curl http://NAS_IP:18080/health
 - `GET /health`：健康检查
 - `GET /api/tasks`：任务列表
 - `POST /api/tasks`：添加直链任务，JSON 示例：`{"url":"https://...","name":"file.bin","provider":"auto"}`
+- `GET /api/providers`：查看四家网盘能力与开关
+- `GET /api/share/parse?url=...`：解析分享链接、分享 ID、提取码和子目录
 - `GET /api/config`：读取 NAS 配置
 - `POST /api/config`：保存 `max_concurrent` 与四家 provider 开关，配置落盘到 `/data/config.json`
 

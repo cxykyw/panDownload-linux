@@ -54,6 +54,35 @@ def provider_for(url):
     if 'xunlei.com' in u: return 'xunlei'
     return 'direct'
 
+SHARE_ID_PATTERNS = {
+    'quark': re.compile(r'/s/([A-Za-z0-9]{8,24})'),
+    'uc': re.compile(r'/s/([A-Za-z0-9]{8,24})'),
+    'aliyun': re.compile(r'/s/([A-Za-z0-9]{8,16})'),
+    'xunlei': re.compile(r'/s/([A-Za-z0-9]{16,40})'),
+}
+PASSCODE_QUERY = re.compile(r'(?:[?&]|\\b)pwd=([A-Za-z0-9]+)', re.I)
+PASSCODE_TEXT = re.compile(r'(?<![/A-Za-z0-9])(?:提取码|提取碼|密码|密碼|访问码|訪問碼|口令|pwd)\\s*[=:：]?\\s*([A-Za-z0-9]{1,12})', re.I)
+FID_PATH = re.compile(r'/([A-Za-z0-9]{32})(?:-[^/?#]*)?')
+KOULING = re.compile(r'/~([A-Za-z0-9]{4,32})~:?/?')
+
+def parse_share(value):
+    raw = str(value or '').strip()
+    if not raw: return {'provider': 'direct', 'share_id': '', 'passcode': '', 'start_fid': '0', 'kouling': '', 'is_kouling': False, 'raw_url': raw}
+    second_http = raw.find('http', 1)
+    if second_http > 0: raw = raw[:second_http]
+    provider = provider_for(raw)
+    pattern = SHARE_ID_PATTERNS.get(provider, re.compile(r'/s/([A-Za-z0-9]{8,40})'))
+    match = pattern.search(raw)
+    share_id = match.group(1) if match else ''
+    cut = share_id.find('http')
+    if cut > 0: share_id = share_id[:cut]
+    passcode = (PASSCODE_QUERY.search(raw) or PASSCODE_TEXT.search(raw))
+    kouling = KOULING.search(raw)
+    fids = [m.group(1) for m in FID_PATH.finditer(raw) if m.group(1) != share_id]
+    return {'provider': provider, 'share_id': share_id, 'passcode': passcode.group(1) if passcode else '',
+            'start_fid': fids[-1] if fids else '0', 'kouling': kouling.group(1) if kouling else '',
+            'is_kouling': bool(kouling and not share_id), 'raw_url': raw}
+
 def task_json(row):
     d = dict(row); d['percent'] = round(d['done'] * 100 / d['size'], 1) if d['size'] else 0
     return d
@@ -107,7 +136,14 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html'):
             raw=HTML.encode(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
         if path == '/health': self.send_json({'status':'ok','service':'gezi-nas','db':DB,'download_dir':DOWNLOAD_DIR,'providers':list(CONFIG.get('providers', {}).keys())}); return
-        if path == '/api/config': self.send_json(CONFIG); return
+        if path == '/api/providers':
+            names = {'quark':'夸克网盘','uc':'UC网盘','aliyun':'阿里云盘','xunlei':'迅雷云盘'}
+            self.send_json([{'id': k, 'name': names[k], 'enabled': CONFIG.get('providers', {}).get(k, {}).get('enabled', True), 'capabilities': {'share_parse': True, 'direct_download': True, 'login': False}} for k in names]); return
+        if path == '/api/share/parse':
+            query = urlparse(self.path).query
+            from urllib.parse import parse_qs
+            value = parse_qs(query).get('url', [''])[0]
+            self.send_json(parse_share(value)); return
         if path == '/api/tasks':
             with db() as c: rows=c.execute('SELECT * FROM tasks ORDER BY created_at DESC').fetchall()
             self.send_json([task_json(x) for x in rows]); return
