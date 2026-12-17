@@ -25,7 +25,8 @@ curl http://NAS_IP:18080/health
 - `POST /api/tasks`：添加直链任务，JSON 示例：`{"url":"https://...","name":"file.bin","provider":"auto"}`
 - `POST /api/tasks/{id}/cancel`：取消 queued/downloading 任务，保留 `.part` 文件
 - `DELETE /api/tasks/{id}`：删除任务记录及其最终文件/`.part` 文件
-- `GET /api/share/parse?url=...`：解析分享链接、分享 ID、提取码和子目录
+- `GET /api/share/list?provider=quark&share_id=...&passcode=...&parent=0`：使用已配置凭证列出分享目录
+- `POST /api/share/download`：提交分享文件条目，服务端换取直链后进入下载队列
 - `GET /api/config`：读取配置；凭证字段只返回掩码
 - `POST /api/config`：保存并发数、四家 provider 开关和凭证字段；凭证保存到 `/data/config.json`
 

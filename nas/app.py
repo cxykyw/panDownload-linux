@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from providers import ProviderError, list_share, get_direct
 
 DATA_DIR = os.environ.get('DATA_DIR', '/data')
 DOWNLOAD_DIR = os.environ.get('DOWNLOAD_DIR', '/downloads')
@@ -222,12 +223,29 @@ class Handler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs
             value = parse_qs(query).get('url', [''])[0]
             self.send_json(parse_share(value)); return
+        if path == '/api/share/list':
+            from urllib.parse import parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                entries = list_share(q.get('provider',[''])[0], q.get('share_id',[''])[0], q.get('passcode',[''])[0], q.get('parent',['0'])[0], CONFIG.get('credentials', {}))
+                self.send_json({'items': entries}); return
+            except ProviderError as e: self.send_json({'error': str(e)}, 502); return
         if path == '/api/tasks':
             with db() as c: rows=c.execute('SELECT * FROM tasks ORDER BY created_at DESC').fetchall()
             self.send_json([task_json(x) for x in rows]); return
         self.send_json({'error':'not found'},404)
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == '/api/share/download':
+            try: body = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
+            except Exception: self.send_json({'error':'invalid json'},400); return
+            try:
+                url = get_direct(body.get('provider',''), body, CONFIG.get('credentials', {}))
+                name = safe_name(body.get('name') or body.get('fid') or 'download.bin')
+                tid = uuid.uuid4().hex; now = time.time(); dest = os.path.join(DOWNLOAD_DIR, name)
+                MANAGER.add((tid, name, body.get('provider','direct'), url, dest, 0, 0, 'queued', '', now, now))
+                self.send_json({'id': tid, 'status': 'queued'}, 201); return
+            except ProviderError as e: self.send_json({'error': str(e)}, 502); return
         if path.startswith('/api/tasks/') and path.endswith('/cancel'):
             tid = path.split('/')[3]
             self.send_json({'id': tid, 'cancelled': MANAGER.cancel(tid)}); return

@@ -1185,7 +1185,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 Docker 实际构建与容器健康验收
+
+
+---
+
+## 2026-12-17 四家 provider 目录与取链入口
+
+**现象**：NAS 版此前只有分享解析和直链任务，分享链接不能进入目录列举与取链流程。
+
+**改法**：新增 `nas/providers.py`，按上游协议接入四家最小调用链：夸克/UC token-detail-download，阿里 share_token-list_by_share-download_url，迅雷 share/share_detail，并新增 `/api/share/list` 与 `/api/share/download`；Dockerfile 复制 provider 模块。
+
+**验收结果**：验收：未验证。四家响应结构和直链字段使用隔离测试桩通过；容器重建成功、状态 healthy、健康接口通过；假夸克分享真实请求返回原始 404/41006，错误透传为 502。
+
+**什么没验证**：四家真实账号凭证、真实有效分享、真实目录列举、取链、转存和完整下载仍未验证；当前 provider 端点/风控差异需要有效账号继续实测。
 
 **现象**：Docker Hub Python 基础镜像经 fnOS 镜像源返回 401，之前只能做 Compose 静态检查；权限补齐后需要真实 build/run。
 
