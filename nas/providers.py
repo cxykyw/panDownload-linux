@@ -40,8 +40,12 @@ def _entry(item):
     return {'fid': str(item.get('fid') or item.get('file_id') or item.get('id') or ''), 'name': item.get('file_name') or item.get('name') or '', 'size': int(item.get('size') or 0), 'is_dir': bool(item.get('dir') or item.get('is_dir') or item.get('file_type') == 0), 'token': item.get('share_fid_token') or item.get('file_token') or item.get('token') or ''}
 
 def _quark_or_uc(provider, share_id, passcode, parent, cred):
-    base = 'https://drive.uc.cn' if provider == 'uc' else 'https://drive.quark.cn'
-    cookie = cred.get('cookie',''); headers = {'Cookie': cookie} if cookie else {}
+    if provider == 'uc':
+        base = 'https://pc-api.uc.cn'; headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'}
+    else:
+        base = 'https://drive-pc.quark.cn'; headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'}
+    cookie = cred.get('cookie','')
+    if cookie: headers['Cookie'] = cookie
     token = _post(base + '/1/clouddrive/share/sharepage/token', {'pwd_id': share_id, 'passcode': passcode or ''}, headers).get('data', {}).get('stoken', '')
     if not token: raise ProviderError('未取得分享凭证')
     query = {'pwd_id': share_id, 'stoken': token, 'pdir_fid': parent or '0', '_page': '1', '_size': '100', '_fetch_total': '1', 'ver': '2'}
@@ -86,9 +90,14 @@ def list_share(provider, share_id, passcode, parent, credentials):
 def get_direct(provider, entry, credentials):
     if entry.get('direct_url'): return entry['direct_url']
     if provider in ('quark','uc'):
-        base = 'https://drive.uc.cn' if provider == 'uc' else 'https://drive.quark.cn'
+        if provider == 'uc':
+            base = 'https://pc-api.uc.cn'; headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'}
+        else:
+            base = 'https://drive-pc.quark.cn'; headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'}
+        cookie = credentials.get(provider,{}).get('cookie','')
+        if cookie: headers['Cookie'] = cookie
         body = {'fids': [entry['fid']], 'fids_token': [entry.get('token','')], 'pwd_id': entry['share_id'], 'stoken': entry.get('stoken','')}
-        data = _post(base + '/1/clouddrive/file/download', body, {'Cookie': credentials.get(provider,{}).get('cookie','')})
+        data = _post(base + '/1/clouddrive/file/download', body, headers)
         values = _items(data, ('download_url','urls','list','items'))
         if isinstance(data.get('data'), dict) and data['data'].get('download_url'): return data['data']['download_url']
         for x in values:

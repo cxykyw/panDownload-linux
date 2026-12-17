@@ -1189,7 +1189,19 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 
 ---
 
-## 2026-12-17 四家 provider 目录与取链入口
+
+
+---
+
+## 2026-12-17 夸克与 UC 真实 API 基址修正
+
+**现象**：provider 适配层把 UC 业务接口指向网页域名，夸克也未使用上游确认的 PC API 域名，真实分享请求会落到错误入口。
+
+**改法**：夸克改用 `drive-pc.quark.cn`，UC 改用 `pc-api.uc.cn`；补齐客户端 UA、Origin、Referer 和 Cookie 头；保留 token、目录、取链调用链。
+
+**验收结果**：验收：未验证。夸克/UC 隔离测试桩确认端点、token、目录和取链映射通过；容器重建成功，health 状态稳定为 healthy，健康接口返回四家 provider。
+
+**什么没验证**：真实有效账号、分享和下载仍未验证；需要用户凭证配置后做 live API 回归。
 
 **现象**：NAS 版此前只有分享解析和直链任务，分享链接不能进入目录列举与取链流程。
 
