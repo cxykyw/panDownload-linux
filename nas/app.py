@@ -26,12 +26,24 @@ DEFAULT_CONFIG = {'max_concurrent': 1, 'download_dir': DOWNLOAD_DIR, 'providers'
     'quark': {'enabled': True}, 'uc': {'enabled': True},
     'aliyun': {'enabled': True}, 'xunlei': {'enabled': True}}, 'credentials': DEFAULT_CREDENTIALS}
 
+def merge_config(value):
+    result = json.loads(json.dumps(DEFAULT_CONFIG))
+    if not isinstance(value, dict): return result
+    for key in ('max_concurrent', 'download_dir'):
+        if key in value: result[key] = value[key]
+    if isinstance(value.get('providers'), dict):
+        for provider, fields in value['providers'].items():
+            if provider in result['providers'] and isinstance(fields, dict): result['providers'][provider].update(fields)
+    if isinstance(value.get('credentials'), dict):
+        for provider, fields in value['credentials'].items():
+            if provider in result['credentials'] and isinstance(fields, dict): result['credentials'][provider].update(fields)
+    return result
+
 def load_config():
     try:
-        with open(CONFIG_FILE, encoding='utf-8') as f: value = json.load(f)
-        return value if isinstance(value, dict) else dict(DEFAULT_CONFIG)
+        with open(CONFIG_FILE, encoding='utf-8') as f: return merge_config(json.load(f))
     except (OSError, ValueError):
-        return dict(DEFAULT_CONFIG)
+        return merge_config({})
 
 def save_config(value):
     tmp = CONFIG_FILE + '.tmp'
@@ -74,8 +86,8 @@ SHARE_ID_PATTERNS = {
     'aliyun': re.compile(r'/s/([A-Za-z0-9]{8,16})'),
     'xunlei': re.compile(r'/s/([A-Za-z0-9]{16,40})'),
 }
-PASSCODE_QUERY = re.compile(r'(?:[?&]|\\b)pwd=([A-Za-z0-9]+)', re.I)
-PASSCODE_TEXT = re.compile(r'(?<![/A-Za-z0-9])(?:提取码|提取碼|密码|密碼|访问码|訪問碼|口令|pwd)\\s*[=:：]?\\s*([A-Za-z0-9]{1,12})', re.I)
+PASSCODE_QUERY = re.compile(r'(?:[?&]|\b)pwd=([A-Za-z0-9]+)', re.I)
+PASSCODE_TEXT = re.compile(r'(?<![/A-Za-z0-9])(?:提取码|提取碼|密码|密碼|访问码|訪問碼|口令|pwd)\s*[=:：]?\s*([A-Za-z0-9]{1,12})', re.I)
 FID_PATH = re.compile(r'/([A-Za-z0-9]{32})(?:-[^/?#]*)?')
 KOULING = re.compile(r'/~([A-Za-z0-9]{4,32})~:?/?')
 
