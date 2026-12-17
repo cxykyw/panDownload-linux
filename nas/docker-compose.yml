@@ -1,0 +1,14 @@
+services:
+  gezi-nas:
+    build: .
+    container_name: gezi-nas
+    restart: unless-stopped
+    ports:
+      - "18080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /data
+      DOWNLOAD_DIR: /downloads
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads

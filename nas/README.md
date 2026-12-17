@@ -1,0 +1,29 @@
+# 鸽子下载 NAS 版（飞牛 OS）
+
+这是面向飞牛 OS 的无桌面 Web 版本入口。服务保留 NAS 必需的任务队列、持久化、断点续传、并发安全的单任务下载、四网盘 provider 标识和 Web 管理界面；当前第一版接收已取得的 HTTP(S) 直链。
+
+## 飞牛 OS 部署
+
+在飞牛 Docker/容器管理中使用本目录构建，端口映射 `18080:8080`，挂载：
+
+- `/data`：SQLite 任务数据库
+- `/downloads`：最终文件与 `.part` 断点文件
+
+也可以在本目录执行：
+
+```bash
+docker compose up -d --build
+curl http://NAS_IP:18080/health
+```
+
+浏览器打开 `http://NAS_IP:18080`。
+
+## 当前 API
+
+- `GET /health`：健康检查
+- `GET /api/tasks`：任务列表
+- `POST /api/tasks`：添加直链任务，JSON 示例：`{"url":"https://...","name":"file.bin","provider":"auto"}`
+
+## 与上游核心的关系
+
+上游项目是 WPF/.NET Framework 4.8，直接带入 Linux 容器会受到 WPF、WinHTTP、Windows DPAPI 和固化 Windows TLS 桥限制。本目录先建立跨平台宿主和持久化边界；夸克、UC、阿里云盘、迅雷云盘的分享解析、登录态存储、取链适配将按 provider 逐家迁移到跨平台实现。上游许可证为 AGPL-3.0，衍生发布需保留许可证和对应源码。

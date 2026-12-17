@@ -1159,3 +1159,15 @@ FlushWrite → WriteCore` 抛 IOException —— **终结器里抛异常无法�
 **什么没验证**：真机杀进程后续传（P3-11 只做纯函数断言）；同路径双任务删除的实际界面表现；
 停滞换链的真机断网复现；链龄预换在真实排队下的取链次数。
 
+---
+
+## 2026-12-17 飞牛 OS NAS 宿主第一版
+
+**现象**：原项目是 Windows WPF/net48，飞牛 OS 无法直接运行桌面端，仓库也没有 Docker/fnOS 入口。
+
+**改法**：新增 `nas/` 独立跨平台宿主：Python Web 控制台、SQLite 任务持久化、队列下载、`.part` 断点续传、健康检查、Dockerfile、Compose 和飞牛部署说明；四网盘统一保留 provider 标识和接入边界。
+
+**验收结果**：验收：未验证。Python 黑盒已实测：健康接口 200、POST 创建任务 201、任务完成、2,097,152 字节文件落盘；`git diff --check` 和文件检查通过。
+
+**什么没验证**：Docker 构建因当前 dsh 用户无 Docker socket 权限未执行；四家网盘登录、分享解析、取链和真实 NAS 网络下载未验证；上游 net48 provider 尚未迁移到 Linux runtime。
+

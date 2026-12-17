@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+import json, os, re, sqlite3, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+DATA_DIR = os.environ.get('DATA_DIR', '/data')
+DOWNLOAD_DIR = os.environ.get('DOWNLOAD_DIR', '/downloads')
+PORT = int(os.environ.get('PORT', '8080'))
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+DB = os.path.join(DATA_DIR, 'gezi-nas.sqlite3')
+
+SCHEMA = '''CREATE TABLE IF NOT EXISTS tasks (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, url TEXT NOT NULL,
+ path TEXT NOT NULL, size INTEGER DEFAULT 0, done INTEGER DEFAULT 0, status TEXT NOT NULL,
+ error TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+);'''
+
+def db():
+    c = sqlite3.connect(DB, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute(SCHEMA); c.commit(); return c
+
+def safe_name(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', name).strip('. ')
+    return name[:180] or 'download.bin'
+
+def provider_for(url):
+    u = url.lower()
+    if 'quark.cn' in u: return 'quark'
+    if 'drive.uc.cn' in u or 'uc.cn' in u: return 'uc'
+    if 'aliyundrive.com' in u or 'alipan.com' in u: return 'aliyun'
+    if 'xunlei.com' in u: return 'xunlei'
+    return 'direct'
+
+def task_json(row):
+    d = dict(row); d['percent'] = round(d['done'] * 100 / d['size'], 1) if d['size'] else 0
+    return d
+
+class DownloadManager:
+    def __init__(self): self.stop = threading.Event(); self.wake = threading.Event(); threading.Thread(target=self.loop, daemon=True).start()
+    def add(self, task):
+        with db() as c: c.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', task)
+        self.wake.set()
+    def loop(self):
+        while not self.stop.is_set():
+            row = None
+            with db() as c: row = c.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
+            if row:
+                self.run(row); continue
+            self.wake.wait(1); self.wake.clear()
+    def run(self, row):
+        tid, path = row['id'], row['path']; part = path + '.part'
+        with db() as c: c.execute("UPDATE tasks SET status='downloading',updated_at=? WHERE id=?", (time.time(), tid))
+        try:
+            existing = os.path.getsize(part) if os.path.exists(part) else 0
+            headers = {'Range': 'bytes=%d-' % existing} if existing else {}
+            req = Request(row['url'], headers=headers, method='GET')
+            with urlopen(req, timeout=60) as r:
+                total = int(r.headers.get('Content-Range','').split('/')[-1]) if r.headers.get('Content-Range') else existing + int(r.headers.get('Content-Length','0') or 0)
+                mode = 'ab' if existing and r.status == 206 else 'wb'
+                if mode == 'wb': existing = 0
+                with open(part, mode) as f:
+                    done = existing
+                    while True:
+                        b = r.read(1024 * 1024)
+                        if not b: break
+                        f.write(b); done += len(b)
+                        with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
+            os.replace(part, path)
+            with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',updated_at=? WHERE id=?", (total, total, time.time(), tid))
+        except Exception as e:
+            with db() as c: c.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (str(e)[:500], time.time(), tid))
+
+MANAGER = DownloadManager()
+
+HTML = '''<!doctype html><meta charset=utf-8><title>鸽子下载 NAS</title><style>body{font:14px system-ui;max-width:1100px;margin:32px auto;background:#f5f7fb;color:#172033}section{background:white;padding:20px;border-radius:14px;margin:14px 0;box-shadow:0 2px 12px #0001}input,select,button{padding:10px;margin:4px;border:1px solid #ccd3df;border-radius:8px}button{background:#315efb;color:#fff;border:0}table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}.bar{background:#e9edf5;border-radius:6px}.bar i{display:block;background:#315efb;height:8px;border-radius:6px}</style><h1>鸽子下载 · NAS版</h1><section><h3>添加下载任务</h3><form id=f><input id=u required style="width:60%" placeholder="直链 URL"><input id=n placeholder="文件名（可选）"><select id=p><option value=auto>自动识别</option><option>quark</option><option>uc</option><option>aliyun</option><option>xunlei</option><option>direct</option></select><button>开始下载</button></form><small>分享链接解析和账号取链接口正在按四家 provider 接入；当前可直接下载已取得的直链。</small></section><section><h3>任务列表</h3><table><thead><tr><th>文件</th><th>网盘</th><th>进度</th><th>状态</th><th>错误</th></tr></thead><tbody id=t></tbody></table></section><script>async function load(){let a=await fetch('/api/tasks').then(r=>r.json());t.innerHTML=a.map(x=>`<tr><td>${x.name}</td><td>${x.provider}</td><td><div class=bar><i style="width:${x.percent}%"></i></div>${x.percent}%</td><td>${x.status}</td><td>${x.error||''}</td></tr>`).join('')}f.onsubmit=async e=>{e.preventDefault();await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u.value,name:n.value,provider:p.value})});u.value='';n.value='';load()};load();setInterval(load,1500)</script>'''
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, data, code=200):
+        raw = json.dumps(data, ensure_ascii=False).encode(); self.send_response(code); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ('/','/index.html'):
+            raw=HTML.encode(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw); return
+        if path == '/health': self.send_json({'status':'ok','service':'gezi-nas','db':DB,'download_dir':DOWNLOAD_DIR}); return
+        if path == '/api/tasks':
+            with db() as c: rows=c.execute('SELECT * FROM tasks ORDER BY created_at DESC').fetchall()
+            self.send_json([task_json(x) for x in rows]); return
+        self.send_json({'error':'not found'},404)
+    def do_POST(self):
+        if urlparse(self.path).path != '/api/tasks': self.send_json({'error':'not found'},404); return
+        try: body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
+        except Exception: self.send_json({'error':'invalid json'},400); return
+        url=str(body.get('url','')).strip(); name=safe_name(body.get('name') or url.rsplit('/',1)[-1].split('?')[0] or 'download.bin')
+        if not re.match(r'^https?://',url): self.send_json({'error':'url must start with http:// or https://'},400); return
+        provider=body.get('provider') or 'auto'; provider=provider_for(url) if provider == 'auto' else provider
+        tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
+        MANAGER.add((tid,name,provider,url,path,0,0,'queued','',now,now)); self.send_json({'id':tid,'status':'queued'},201)
+
+if __name__ == '__main__':
+    print('GeZi NAS listening on :%d' % PORT, flush=True)
+    ThreadingHTTPServer(('0.0.0.0',PORT),Handler).serve_forever()
