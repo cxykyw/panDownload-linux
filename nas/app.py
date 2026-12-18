@@ -290,7 +290,7 @@ class DownloadManager:
         threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(NC)]
         for t in threads: t.start()
         prev_done, prev_ts, ema = done, time.time(), 0.0
-        slow_since = None
+        speeds = []  # 最近 60 秒采样（30 个 2s 样本），平均速度判定限流，抗抖动
         try:
             while any(t.is_alive() for t in threads):
                 if cancel_event.is_set(): break
@@ -302,20 +302,19 @@ class DownloadManager:
                     ema = inst if not ema else 0.6 * inst + 0.4 * ema
                     DL_SPEED[tid] = int(ema)
                 prev_done, prev_ts = done, now
-                # 限速自动换链：速度持续 <300KB/s 超 30s，且距上次换链 >90s → 重新取直链
-                if link_ctx and ema < 300 * 1024 and now - prev_ts <= 2.5:
-                    slow_since = slow_since or now
-                    if now - slow_since > 30 and url_box['refreshed'] < 5 and now - url_box['last_refresh'] > 90:
-                        try:
-                            new_url, _ = get_direct(link_ctx.get('provider', row['provider']), link_ctx, CONFIG.get('credentials', {}))
-                            if new_url and new_url != url_box['url']:
-                                url_box['url'] = new_url; url_box['refreshed'] += 1
-                                url_box['last_refresh'] = now
-                                with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次' % url_box['refreshed'], tid))
-                        except ProviderError: pass
-                        slow_since = now
-                else:
-                    slow_since = None
+                # 限流自动换链：最近 60 秒平均速度 <300KB/s → 重新取直链
+                if len(speeds) > 30: speeds.pop(0)
+                avg = sum(speeds) / len(speeds) if speeds else 0
+                if (link_ctx and len(speeds) == 30 and avg < 300 * 1024
+                        and url_box['refreshed'] < 8 and now - url_box['last_refresh'] > 90):
+                    try:
+                        new_url, _ = get_direct(link_ctx.get('provider', row['provider']), link_ctx, CONFIG.get('credentials', {}))
+                        if new_url and new_url != url_box['url']:
+                            url_box['url'] = new_url; url_box['refreshed'] += 1
+                            url_box['last_refresh'] = now; speeds.clear()
+                            with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次' % url_box['refreshed'], tid))
+                    except ProviderError: pass
+                speeds.append(max(0.0, done - sum(c[2] for c in chunks)))
                 done = sum(counters)
                 with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
                 for i, cch in enumerate(chunks): cch[2] = counters[i]
