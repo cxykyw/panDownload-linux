@@ -94,7 +94,8 @@ async function downloadSelected(){
  if(errs.length)alert('成功 '+ok+' 个，失败 '+errs.length+' 个：\\n'+errs.join('\\n'));
 }
 async function load(){let a=await j('/api/tasks');
- t.innerHTML=a.map(x=>'<tr><td>'+x.name+'</td><td>'+x.provider+'</td><td><div class=bar><i style="width:'+x.percent+'%"></i></div>'+x.percent+'%</td><td>'+x.status+'</td><td>'+(x.error||'')+'</td><td>'
+ function fs(n){if(!n)return'';return n>=1048576?(n/1048576).toFixed(1)+' MB/s':(n/1024).toFixed(0)+' KB/s'}
+ t.innerHTML=a.map(x=>'<tr><td>'+x.name+'</td><td>'+x.provider+'</td><td><div class=bar><i style="width:'+x.percent+'%"></i></div>'+x.percent+'%'+(x.speed?' <span class=muted>'+fs(x.speed)+'</span>':'')+'</td><td>'+x.status+'</td><td>'+(x.error||'')+'</td><td>'
   +(x.status==='downloading'||x.status==='queued'?'<button class=gray onclick="cancelTask(\\''+x.id+'\\')">取消</button> ':'')
   +'<button class=red onclick="deleteTask(\\''+x.id+'\\')">删除</button></td></tr>').join('')}
 async function cancelTask(id){await fetch('/api/tasks/'+id+'/cancel',{method:'POST'});load()}

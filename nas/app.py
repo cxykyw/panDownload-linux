@@ -114,8 +114,12 @@ def parse_share(value):
             'start_fid': fids[-1] if fids else '0', 'kouling': kouling.group(1) if kouling else '',
             'is_kouling': bool(kouling and not share_id), 'raw_url': raw}
 
+DL_SPEED = {}  # tid -> 引擎侧实测字节/秒（EMA 平滑）
+
 def task_json(row):
     d = dict(row); d['percent'] = round(d['done'] * 100 / d['size'], 1) if d['size'] else 0
+    if d['status'] != 'downloading': DL_SPEED.pop(d['id'], None)
+    d['speed'] = int(DL_SPEED.get(d['id'], 0))
     return d
 
 class DownloadManager:
@@ -278,10 +282,18 @@ class DownloadManager:
                     pos = start + counters[idx]
         threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(NC)]
         for t in threads: t.start()
+        prev_done, prev_ts, ema = done, time.time(), 0.0
         try:
             while any(t.is_alive() for t in threads):
                 if cancel_event.is_set(): break
                 time.sleep(2)
+                done = sum(counters)
+                now = time.time()
+                if now > prev_ts:
+                    inst = max(0.0, (done - prev_done) / (now - prev_ts))
+                    ema = inst if not ema else 0.6 * inst + 0.4 * ema
+                    DL_SPEED[tid] = int(ema)
+                prev_done, prev_ts = done, now
                 done = sum(counters)
                 with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
                 for i, cch in enumerate(chunks): cch[2] = counters[i]
@@ -301,6 +313,7 @@ class DownloadManager:
             with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',error='',updated_at=? WHERE id=?", (total, total, time.time(), tid))
         except InterruptedError:
             # 取消：保留 part 与 sidecar，进度不丢
+            DL_SPEED.pop(tid, None)
             with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
         finally:
             if fd >= 0:
