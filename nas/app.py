@@ -370,6 +370,17 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/tasks/') and path.endswith('/cancel'):
             tid = path.split('/')[3]
             self.send_json({'id': tid, 'cancelled': MANAGER.cancel(tid)}); return
+        if path.startswith('/api/tasks/') and path.endswith('/retry'):
+            tid = path.split('/')[3]
+            with db() as c:
+                row = c.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+                if not row: self.send_json({'error':'task not found'},404); return
+                if row['status'] in ('completed',):
+                    self.send_json({'error':'task already completed'},409); return
+                # cancelled/failed 重新排队：分片 sidecar 保留，续传已下部分
+                c.execute("UPDATE tasks SET status='queued',error='',updated_at=? WHERE id=?", (time.time(), tid))
+            self.wake.set()
+            self.send_json({'id': tid, 'requeued': True}); return
         if path == '/api/config':
             try: value = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             except Exception: self.send_json({'error':'invalid json'},400); return
