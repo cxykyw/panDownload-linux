@@ -240,57 +240,90 @@ class DownloadManager:
             with self.lock: self.active.pop(tid, None)
 
     def run_chunked(self, row, cancel_event, dl_headers, total, part, stfile, tid):
-        """多连接分片下载：预分配文件 + pwrite 各写各的区间 + 分片级断点续传 + 限速自动换链。"""
+        """多连接分片下载（按上游实测模型重构）：
+        - 固定 16MB 小段，worker 领段下载：连接数可任意调整，断点文件不受影响
+        - 夸克/UC 按连接限速（单连接 40~80KB/s），256 连接实测 20+MB/s
+        - 阿里单 IP 硬上限 2.5MB/s（64 连接封顶）；迅雷并发超 16 会 503
+        - 换链 = 吃新直链的突发窗口：速度跌破峰值 40% 持续 6 秒触发，
+          一次取 3 条轮换（取链频率降为 1/3），冷却 5 分钟，全程最多 6 次
+        """
         path = row['path']
-        NC = min(16, max(2, total // (16 * 1024 * 1024)))
-        url_box = {'url': row['url'], 'refreshed': 0, 'last_refresh': 0.0}
+        provider = row['provider']
+        NC = {'quark': 256, 'uc': 256, 'aliyun': 64, 'xunlei': 16}.get(provider, 64)
+        url_box = {'url': row['url']}
         link_ctx = {}
         try:
             stored = json.loads(str(row['request_headers'] or '{}'))
             link_ctx = stored.get('_entry') or {}
             dl_headers = {k: v for k, v in stored.items() if k != '_entry'}
         except (KeyError, ValueError, TypeError): pass
-        seg = total // NC
-        # 分片表：[start, end, done]；恢复时读 sidecar
-        chunks = [[i * seg, (total - 1) if i == NC - 1 else (i + 1) * seg - 1, 0] for i in range(NC)]
+        # 固定 16MB 段表（与 NC 解耦）
+        SEG = 16 * 1024 * 1024
+        nseg = (total + SEG - 1) // SEG
+        chunks = [[i * SEG, min(total, (i + 1) * SEG) - 1, 0] for i in range(nseg)]
+        migrated = False
         if os.path.exists(stfile) and os.path.exists(part):
             try:
                 saved = json.loads(open(stfile, encoding='utf-8').read())
-                if saved.get('total') == total and len(saved.get('chunks', [])) == NC:
-                    chunks = saved['chunks']
+                old = saved.get('chunks', [])
+                if saved.get('total') == total and old and len(old[0]) == 3:
+                    if len(old) == len(chunks):
+                        chunks = old  # 同段表直接续传
+                    else:
+                        # 旧段表迁移：旧段已写前缀 → 有效区间 → 新段交集
+                        intervals = [(s, s + d) for s, e, d in old if d > 0]
+                        for ns, ne, _ in chunks:
+                            covered = 0
+                            for s, e in intervals:
+                                lo, hi = max(ns, s), min(ne + 1, e)
+                                if hi > lo: covered += hi - lo
+                            chunks[(ns // SEG)][2] = covered
+                        migrated = True
             except (ValueError, OSError): pass
         elif os.path.exists(part):
-            os.remove(part)  # 旧单流残留与新分片表不兼容，重来
+            os.remove(part)
         done = sum(c[2] for c in chunks)
         fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
         os.ftruncate(fd, total)
         counters = [c[2] for c in chunks]
+        seg_lock = threading.Lock()
+        seg_queue = [i for i in range(nseg) if counters[i] < (chunks[i][1] - chunks[i][0] + 1)]
         errors = []
-        def work(idx):
-            start, end, _ = chunks[idx]
-            pos = start + counters[idx]
-            retry = 0
-            while pos <= end and not cancel_event.is_set():
-                try:
-                    req = Request(url_box['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, end)}, method='GET')
-                    with urlopen(req, timeout=60) as r:
-                        if r.status not in (206, 200): raise RuntimeError('分片请求返回 %s' % r.status)
-                        while pos <= end:
-                            if cancel_event.is_set(): raise InterruptedError()
-                            b = r.read(1024 * 1024)
-                            if not b: break
-                            os.pwrite(fd, b, pos); pos += len(b); counters[idx] = pos - start
-                            retry = 0
-                except InterruptedError: raise
-                except (HTTPError, URLError, TimeoutError, OSError) as e:
-                    retry += 1
-                    if retry > 5: errors.append('分片%d: %s' % (idx, str(e)[:200])); return
-                    time.sleep(0.5 * retry)
-                    pos = start + counters[idx]
-        threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(NC)]
+        fail_streak = [0]
+        def work():
+            while not cancel_event.is_set():
+                with seg_lock:
+                    if not seg_queue: return
+                    idx = seg_queue.pop(0)
+                start, end, _ = chunks[idx]
+                pos = start + counters[idx]
+                seg_end = end
+                retry = 0
+                while pos <= seg_end and not cancel_event.is_set():
+                    try:
+                        req = Request(url_box['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, seg_end)}, method='GET')
+                        with urlopen(req, timeout=60) as r:
+                            if r.status not in (206, 200): raise RuntimeError('分片请求返回 %s' % r.status)
+                            while pos <= seg_end:
+                                if cancel_event.is_set(): raise InterruptedError()
+                                b = r.read(1024 * 512)
+                                if not b: break
+                                os.pwrite(fd, b, pos); pos += len(b); counters[idx] = pos - start
+                                retry = 0; fail_streak[0] = 0
+                    except InterruptedError: raise
+                    except (HTTPError, URLError, TimeoutError, OSError) as e:
+                        retry += 1; fail_streak[0] += 1
+                        if retry > 8:
+                            errors.append('段%d: %s' % (idx, str(e)[:200]))
+                            with seg_lock: seg_queue.append(idx)
+                            return
+                        time.sleep(min(0.5 * retry, 5))
+                        pos = start + counters[idx]
+        threads = [threading.Thread(target=work, daemon=True) for _ in range(min(NC, max(1, len(seg_queue))))]
         for t in threads: t.start()
         prev_done, prev_ts, ema = done, time.time(), 0.0
-        speeds = []  # 最近 60 秒采样（30 个 2s 样本），平均速度判定限流，抗抖动
+        peak = 0.0; low_since = None
+        pool = []; last_fetch = 0.0; refresh_count = 0; last_switch = 0.0
         try:
             while any(t.is_alive() for t in threads):
                 if cancel_event.is_set(): break
@@ -301,20 +334,33 @@ class DownloadManager:
                     inst = max(0.0, (done - prev_done) / (now - prev_ts))
                     ema = inst if not ema else 0.6 * inst + 0.4 * ema
                     DL_SPEED[tid] = int(ema)
+                    if inst > peak: peak = inst
                 prev_done, prev_ts = done, now
-                # 限流自动换链：最近 60 秒平均速度 <300KB/s → 重新取直链
-                if len(speeds) > 30: speeds.pop(0)
-                avg = sum(speeds) / len(speeds) if speeds else 0
-                if (link_ctx and len(speeds) == 30 and avg < 300 * 1024
-                        and url_box['refreshed'] < 8 and now - url_box['last_refresh'] > 90):
-                    try:
-                        new_url, _ = get_direct(link_ctx.get('provider', row['provider']), link_ctx, CONFIG.get('credentials', {}))
-                        if new_url and new_url != url_box['url']:
-                            url_box['url'] = new_url; url_box['refreshed'] += 1
-                            url_box['last_refresh'] = now; speeds.clear()
-                            with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次' % url_box['refreshed'], tid))
-                    except ProviderError: pass
-                speeds.append(max(0.0, done - sum(c[2] for c in chunks)))
+                # 换链（上游模型）：跌破峰值 40% 持续 6 秒 → 池轮换；池空才取链（一次 3 条）
+                if link_ctx and peak > 0 and ema < peak * 0.4:
+                    low_since = low_since or now
+                    if (now - low_since > 6 and refresh_count < 6
+                            and now - last_switch > (300 if refresh_count >= 1 else 20)):
+                        if pool:
+                            nxt = pool.pop(0)
+                            if nxt != url_box['url']:
+                                url_box['url'] = nxt; refresh_count += 1; last_switch = now
+                                with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次(池)' % refresh_count, tid))
+                        elif now - last_fetch > 60:
+                            got = 0
+                            for _ in range(3):
+                                try:
+                                    u, _ = get_direct(link_ctx.get('provider', provider), link_ctx, CONFIG.get('credentials', {}))
+                                    if u and u != url_box['url'] and u not in pool: pool.append(u); got += 1
+                                except ProviderError: break
+                            last_fetch = now
+                            if got and pool:
+                                nxt = pool.pop(0)
+                                url_box['url'] = nxt; refresh_count += 1; last_switch = now
+                                with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次' % refresh_count, tid))
+                        low_since = now
+                else:
+                    low_since = None
                 done = sum(counters)
                 with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
                 for i, cch in enumerate(chunks): cch[2] = counters[i]
@@ -333,7 +379,6 @@ class DownloadManager:
                 except OSError: pass
             with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',error='',updated_at=? WHERE id=?", (total, total, time.time(), tid))
         except InterruptedError:
-            # 取消：保留 part 与 sidecar，进度不丢
             DL_SPEED.pop(tid, None)
             with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
         finally:
