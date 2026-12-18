@@ -240,9 +240,16 @@ class DownloadManager:
             with self.lock: self.active.pop(tid, None)
 
     def run_chunked(self, row, cancel_event, dl_headers, total, part, stfile, tid):
-        """多连接分片下载：预分配文件 + pwrite 各写各的区间 + 分片级断点续传。"""
+        """多连接分片下载：预分配文件 + pwrite 各写各的区间 + 分片级断点续传 + 限速自动换链。"""
         path = row['path']
         NC = min(16, max(2, total // (16 * 1024 * 1024)))
+        url_box = {'url': row['url'], 'refreshed': 0, 'last_refresh': 0.0}
+        link_ctx = {}
+        try:
+            stored = json.loads(str(row['request_headers'] or '{}'))
+            link_ctx = stored.get('_entry') or {}
+            dl_headers = {k: v for k, v in stored.items() if k != '_entry'}
+        except (KeyError, ValueError, TypeError): pass
         seg = total // NC
         # 分片表：[start, end, done]；恢复时读 sidecar
         chunks = [[i * seg, (total - 1) if i == NC - 1 else (i + 1) * seg - 1, 0] for i in range(NC)]
@@ -265,7 +272,7 @@ class DownloadManager:
             retry = 0
             while pos <= end and not cancel_event.is_set():
                 try:
-                    req = Request(row['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, end)}, method='GET')
+                    req = Request(url_box['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, end)}, method='GET')
                     with urlopen(req, timeout=60) as r:
                         if r.status not in (206, 200): raise RuntimeError('分片请求返回 %s' % r.status)
                         while pos <= end:
@@ -283,6 +290,7 @@ class DownloadManager:
         threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(NC)]
         for t in threads: t.start()
         prev_done, prev_ts, ema = done, time.time(), 0.0
+        slow_since = None
         try:
             while any(t.is_alive() for t in threads):
                 if cancel_event.is_set(): break
@@ -294,6 +302,20 @@ class DownloadManager:
                     ema = inst if not ema else 0.6 * inst + 0.4 * ema
                     DL_SPEED[tid] = int(ema)
                 prev_done, prev_ts = done, now
+                # 限速自动换链：速度持续 <300KB/s 超 30s，且距上次换链 >90s → 重新取直链
+                if link_ctx and ema < 300 * 1024 and now - prev_ts <= 2.5:
+                    slow_since = slow_since or now
+                    if now - slow_since > 30 and url_box['refreshed'] < 5 and now - url_box['last_refresh'] > 90:
+                        try:
+                            new_url, _ = get_direct(link_ctx.get('provider', row['provider']), link_ctx, CONFIG.get('credentials', {}))
+                            if new_url and new_url != url_box['url']:
+                                url_box['url'] = new_url; url_box['refreshed'] += 1
+                                url_box['last_refresh'] = now
+                                with db() as c: c.execute("UPDATE tasks SET error=? WHERE id=?", ('已自动换链 %d 次' % url_box['refreshed'], tid))
+                        except ProviderError: pass
+                        slow_since = now
+                else:
+                    slow_since = None
                 done = sum(counters)
                 with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
                 for i, cch in enumerate(chunks): cch[2] = counters[i]
@@ -424,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ProviderError as ex:
                     self.send_json({'error':'文件「%s」取直链失败：%s' % (e.get('name',''), ex)},502); return
                 tid = uuid.uuid4().hex
-                MANAGER.add((tid, dest, provider, dl_url, os.path.join(DOWNLOAD_DIR, dest), 0, 0, 'queued', '', json.dumps(dl_headers), now, now))
+                MANAGER.add((tid, dest, provider, dl_url, os.path.join(DOWNLOAD_DIR, dest), 0, 0, 'queued', '', json.dumps({**dl_headers, '_entry': e}), now, now))
                 created.append({'id': tid, 'name': dest})
             self.send_json({'queued': len(created), 'tasks': created}, 201); return
         tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
