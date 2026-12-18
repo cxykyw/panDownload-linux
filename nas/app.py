@@ -167,16 +167,37 @@ class DownloadManager:
                     threading.Thread(target=self.run, args=(row, event), daemon=True).start()
             self.wake.wait(.25); self.wake.clear()
     def run(self, row, cancel_event):
-        tid, path = row['id'], row['path']; part = path + '.part'
+        tid, path = row['id'], row['path']; part = path + '.part'; stfile = path + '.st.json'
         with db() as c: c.execute("UPDATE tasks SET status='downloading',updated_at=? WHERE id=?", (time.time(), tid))
         try:
+            dl_headers = {}
+            try: dl_headers = json.loads(str(row['request_headers'] or '{}'))
+            except (KeyError, ValueError, TypeError): dl_headers = {}
+            # ① 探测：总长与 Range 支持（Range 探测失败退回单流）
+            total, ranged = 0, False
+            for attempt in range(3):
+                try:
+                    req = Request(row['url'], headers={**dl_headers, 'Range': 'bytes=0-0'}, method='GET')
+                    with urlopen(req, timeout=60) as r:
+                        if r.status == 206:
+                            cr = r.headers.get('Content-Range','')
+                            total = int(cr.rsplit('/',1)[-1]) if '/' in cr else 0
+                            ranged = total > 0
+                        else:
+                            total = int(r.headers.get('Content-Length','0') or 0)
+                    break
+                except (HTTPError, URLError, TimeoutError, OSError) as e:
+                    if attempt == 2: raise RuntimeError('探测下载地址失败: %s' % str(e)[:200])
+                    time.sleep(0.5 * (2 ** attempt))
+            # ② 多连接分片（>=32MB 且支持 Range 时启用，绕开单连接限速）
+            if ranged and total >= 32 * 1024 * 1024:
+                self.run_chunked(row, cancel_event, dl_headers, total, part, stfile, tid)
+                return
+            # ③ 单流下载（小文件 / 不支持 Range）
             last_error = ''
             for attempt in range(3):
                 try:
                     existing = os.path.getsize(part) if os.path.exists(part) else 0
-                    dl_headers = {}
-                    try: dl_headers = json.loads(str(row['request_headers'] or '{}'))
-                    except (KeyError, ValueError, TypeError): dl_headers = {}
                     headers = dict(dl_headers)
                     if existing: headers['Range'] = 'bytes=%d-' % existing
                     req = Request(row['url'], headers=headers, method='GET')
@@ -213,6 +234,78 @@ class DownloadManager:
             with db() as c: c.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (str(e)[:500], time.time(), tid))
         finally:
             with self.lock: self.active.pop(tid, None)
+
+    def run_chunked(self, row, cancel_event, dl_headers, total, part, stfile, tid):
+        """多连接分片下载：预分配文件 + pwrite 各写各的区间 + 分片级断点续传。"""
+        path = row['path']
+        NC = min(16, max(2, total // (16 * 1024 * 1024)))
+        seg = total // NC
+        # 分片表：[start, end, done]；恢复时读 sidecar
+        chunks = [[i * seg, (total - 1) if i == NC - 1 else (i + 1) * seg - 1, 0] for i in range(NC)]
+        if os.path.exists(stfile) and os.path.exists(part):
+            try:
+                saved = json.loads(open(stfile, encoding='utf-8').read())
+                if saved.get('total') == total and len(saved.get('chunks', [])) == NC:
+                    chunks = saved['chunks']
+            except (ValueError, OSError): pass
+        elif os.path.exists(part):
+            os.remove(part)  # 旧单流残留与新分片表不兼容，重来
+        done = sum(c[2] for c in chunks)
+        fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
+        os.ftruncate(fd, total)
+        counters = [c[2] for c in chunks]
+        errors = []
+        def work(idx):
+            start, end, _ = chunks[idx]
+            pos = start + counters[idx]
+            retry = 0
+            while pos <= end and not cancel_event.is_set():
+                try:
+                    req = Request(row['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, end)}, method='GET')
+                    with urlopen(req, timeout=60) as r:
+                        if r.status not in (206, 200): raise RuntimeError('分片请求返回 %s' % r.status)
+                        while pos <= end:
+                            if cancel_event.is_set(): raise InterruptedError()
+                            b = r.read(1024 * 1024)
+                            if not b: break
+                            os.pwrite(fd, b, pos); pos += len(b); counters[idx] = pos - start
+                            retry = 0
+                except InterruptedError: raise
+                except (HTTPError, URLError, TimeoutError, OSError) as e:
+                    retry += 1
+                    if retry > 5: errors.append('分片%d: %s' % (idx, str(e)[:200])); return
+                    time.sleep(0.5 * retry)
+                    pos = start + counters[idx]
+        threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(NC)]
+        for t in threads: t.start()
+        try:
+            while any(t.is_alive() for t in threads):
+                if cancel_event.is_set(): break
+                time.sleep(2)
+                done = sum(counters)
+                with db() as c: c.execute('UPDATE tasks SET size=?,done=?,updated_at=? WHERE id=?', (total, done, time.time(), tid))
+                for i, cch in enumerate(chunks): cch[2] = counters[i]
+                tmp = stfile + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f: json.dump({'total': total, 'chunks': chunks}, f)
+                os.replace(tmp, stfile)
+            for t in threads: t.join(5)
+            if cancel_event.is_set(): raise InterruptedError('task cancelled')
+            if errors: raise RuntimeError('; '.join(errors[:3]))
+            done = sum(counters)
+            if done < total: raise RuntimeError('分片未完成: %d/%d' % (done, total))
+            os.close(fd); fd = -1
+            os.replace(part, path)
+            for p in (stfile,):
+                try: os.remove(p)
+                except OSError: pass
+            with db() as c: c.execute("UPDATE tasks SET size=?,done=?,status='completed',error='',updated_at=? WHERE id=?", (total, total, time.time(), tid))
+        except InterruptedError:
+            # 取消：保留 part 与 sidecar，进度不丢
+            with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
+        finally:
+            if fd >= 0:
+                try: os.close(fd)
+                except OSError: pass
 
 MANAGER = DownloadManager()
 
