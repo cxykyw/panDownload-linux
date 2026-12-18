@@ -7,24 +7,30 @@ input,select,button{padding:10px;margin:4px;border:1px solid #ccd3df;border-radi
 button{background:#315efb;color:#fff;border:0;cursor:pointer}
 button.gray{background:#8892a6}
 button.red{background:#d64541}
+button.green{background:#2a9d5c}
 table{width:100%;border-collapse:collapse}
 td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}
 .bar{background:#e9edf5;border-radius:6px;width:160px}
 .bar i{display:block;background:#315efb;height:8px;border-radius:6px}
 .muted{color:#8892a6;font-size:12px}
 .cred input{width:220px}
+.err{color:#d64541}
 </style>
 <h1>鸽子下载 · NAS版</h1>
 
 <section><h3>网盘分享下载</h3>
-<div><input id=surl style="width:55%" placeholder="粘贴分享链接（可含提取码文案）"><input id=spass style="width:110px" placeholder="提取码(可选)"><button onclick="parseShare()">解析</button></div>
+<div><input id=surl style="width:55%" placeholder="粘贴分享链接（可含提取码文案）"><input id=spass style="width:110px" placeholder="提取码(可选)"><button onclick="parseShare()">解析并列出文件</button></div>
+<div class=muted>贴入夸克 / UC / 阿里云盘 / 迅雷的分享链接，勾选要下载的文件即可。</div>
 <div id=pinfo class=muted></div>
-<div id=browsebox style="display:none"><button class=gray onclick="browseUp()">返回上级</button> <span id=crumb class=muted></span>
-<table><thead><tr><th>名称</th><th>大小</th><th>操作</th></tr></thead><tbody id=filelist></tbody></table></div>
+<div id=browsebox style="display:none">
+<div><button class=gray onclick="browseUp()">返回上级</button> <span id=crumb class=muted></span>
+<button class=green onclick="downloadSelected()">下载勾选文件</button> <span id=selinfo class=muted></span></div>
+<table><thead><tr><th style="width:36px"><input type=checkbox id=checkall onchange="toggleAll(this)"></th><th>名称</th><th>大小</th><th>操作</th></tr></thead><tbody id=filelist></tbody></table>
+</div>
 </section>
 
 <section><h3>直链下载</h3>
-<form id=f><input id=u required style="width:60%" placeholder="直链 URL"><input id=n placeholder="文件名（可选）"><button>开始下载</button></form>
+<form id=f><input id=u required style="width:60%" placeholder="HTTP/HTTPS 直链 URL（贴分享链接会自动转到上方选择文件）"><input id=n placeholder="文件名（可选）"><button>开始下载</button></form>
 </section>
 
 <section><h3>任务列表</h3>
@@ -39,7 +45,7 @@ td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}
 </section>
 
 <script>
-var SHARE=null, STACK=[];
+var SHARE=null, STACK=[], ENTRIES={};
 async function j(url,opt){let r=await fetch(url,opt);let d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
 async function parseShare(){
  try{
@@ -48,30 +54,44 @@ async function parseShare(){
   SHARE=await j('/api/share/parse?url='+encodeURIComponent(url));
   if(!SHARE.share_id){pinfo.textContent='未识别出分享 ID：'+(SHARE.kouling?'这是夸克口令，请改用完整链接':'请检查链接');browsebox.style.display='none';return}
   pinfo.textContent='已识别：'+SHARE.provider+' · 分享ID '+SHARE.share_id+(SHARE.passcode?' · 提取码 '+SHARE.passcode:'');
-  STACK=[]; browse('0');
- }catch(e){pinfo.textContent='解析失败：'+e.message}
+  STACK=[]; ENTRIES={}; browse('0');
+ }catch(e){pinfo.textContent='解析失败：'+e.message;pinfo.className='muted err'}
 }
 function fmtSize(n){if(!n)return'';let u=['B','KB','MB','GB','TB'],i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+u[i]}
+function toggleAll(box){document.querySelectorAll('#filelist input[type=checkbox]').forEach(cb=>{if(!cb.disabled)cb.checked=box.checked});updateSel()}
+function updateSel(){let n=document.querySelectorAll('#filelist input[type=checkbox]:checked').length;selinfo.textContent=n?('已勾选 '+n+' 个文件'):''}
 async function browse(fid){
  try{
   let q='provider='+SHARE.provider+'&share_id='+encodeURIComponent(SHARE.share_id)+'&passcode='+encodeURIComponent(SHARE.passcode||'')+'&parent='+encodeURIComponent(fid);
   let d=await j('/api/share/list?'+q);
-  STACK.push(fid); crumb.textContent='目录 '+STACK.length;
-  filelist.innerHTML=d.items.map(x=>'<tr><td>'+(x.is_dir?'📁 ':'📄 ')+x.name+'</td><td>'+fmtSize(x.size)+'</td><td>'
-    +(x.is_dir?'<button class=gray onclick=\\'browse("'+x.fid+'")\\'>进入</button>'
-             :'<button onclick=\\'dlFile('+JSON.stringify(JSON.stringify(x))+')\\'>下载</button>')+'</td></tr>').join('')
-    ||'<tr><td colspan=3 class=muted>目录为空</td></tr>';
+  STACK.push(fid); crumb.textContent='目录第 '+STACK.length+' 层';
+  ENTRIES={};
+  filelist.innerHTML=d.items.map(x=>{
+   ENTRIES[x.fid]=x;
+   let cb=x.is_dir?'':'<input type=checkbox data-fid="'+x.fid+'" onchange="updateSel()">';
+   let op=x.is_dir?'<button class=gray onclick=\\'browse("'+x.fid+'")\\'>进入</button>'
+                  :'<button onclick=\\'dlEntry("'+x.fid+'")\\'>下载</button>';
+   return '<tr><td>'+cb+'</td><td>'+(x.is_dir?'📁 ':'📄 ')+x.name+'</td><td>'+fmtSize(x.size)+'</td><td>'+op+'</td></tr>';
+  }).join('')||'<tr><td colspan=4 class=muted>目录为空</td></tr>';
+  document.getElementById('checkall').checked=false; selinfo.textContent='';
   browsebox.style.display='';
- }catch(e){filelist.innerHTML='<tr><td colspan=3 class=red-text>目录读取失败：'+e.message+'</td></tr>';browsebox.style.display=''}
+ }catch(e){filelist.innerHTML='<tr><td colspan=4 class=err>目录读取失败：'+e.message+'</td></tr>';browsebox.style.display=''}
 }
 function browseUp(){if(STACK.length>1){STACK.pop();browse(STACK[STACK.length-1])}}
-async function dlFile(entryJson){
- let x=JSON.parse(entryJson);
- try{
-  let d=await j('/api/share/download',{method:'POST',headers:{'content-type':'application/json'},
-    body:JSON.stringify({provider:x.provider,share_id:x.share_id,stoken:x.stoken||'',share_token:x.share_token||'',pass_code_token:x.pass_code_token||'',fid:x.fid,token:x.token||'',name:x.name})});
-  alert('已加入下载队列：'+x.name); load();
- }catch(e){alert('下载失败：'+e.message)}
+function entryBody(x){return {provider:x.provider,share_id:x.share_id,stoken:x.stoken||'',share_token:x.share_token||'',pass_code_token:x.pass_code_token||'',fid:x.fid,token:x.token||'',name:x.name}}
+async function dlEntry(fid){
+ let x=ENTRIES[fid]; if(!x)return;
+ try{await j('/api/share/download',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(entryBody(x))});
+  load()}catch(e){alert('「'+x.name+'」下载失败：'+e.message)}
+}
+async function downloadSelected(){
+ let fids=[...document.querySelectorAll('#filelist input[type=checkbox]:checked')].map(cb=>cb.dataset.fid);
+ if(!fids.length){alert('先勾选要下载的文件');return}
+ let ok=0, errs=[];
+ for(let fid of fids){try{await j('/api/share/download',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(entryBody(ENTRIES[fid]))});ok++}
+  catch(e){errs.push(ENTRIES[fid].name+': '+e.message)}}
+ load();
+ if(errs.length)alert('成功 '+ok+' 个，失败 '+errs.length+' 个：\\n'+errs.join('\\n'));
 }
 async function load(){let a=await j('/api/tasks');
  t.innerHTML=a.map(x=>'<tr><td>'+x.name+'</td><td>'+x.provider+'</td><td><div class=bar><i style="width:'+x.percent+'%"></i></div>'+x.percent+'%</td><td>'+x.status+'</td><td>'+(x.error||'')+'</td><td>'
@@ -79,7 +99,19 @@ async function load(){let a=await j('/api/tasks');
   +'<button class=red onclick="deleteTask(\\''+x.id+'\\')">删除</button></td></tr>').join('')}
 async function cancelTask(id){await fetch('/api/tasks/'+id+'/cancel',{method:'POST'});load()}
 async function deleteTask(id){await fetch('/api/tasks/'+id,{method:'DELETE'});load()}
-f.onsubmit=async e=>{e.preventDefault();await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u.value,name:n.value,provider:'auto'})});u.value='';n.value='';load()};
+f.onsubmit=async e=>{
+ e.preventDefault();
+ let v=u.value.trim();
+ // 网盘分享链接：转到上方文件选择流程，让用户自己勾选
+ if(/pan\\.quark\\.cn|drive\\.uc\\.cn|aliyundrive\\.com|alipan\\.com|pan\\.xunlei\\.com/i.test(v)){
+  surl.value=v; spass.value=n.value&&/pwd=/.test(n.value)?'':spass.value;
+  await parseShare();
+  document.getElementById('browsebox').scrollIntoView({behavior:'smooth'});
+  return;
+ }
+ await fetch('/api/tasks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:v,name:n.value,provider:'auto'})});
+ u.value='';n.value='';load();
+};
 async function saveCred(p,k){let v=document.getElementById('c_'+p+'_'+k).value;
  try{await j('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({credentials:JSON.parse(JSON.stringify({[p]:{[k]:v}}))})});
   document.getElementById('s_'+p+'_'+k).textContent='已保存'+(v?'':'（空）')}catch(e){document.getElementById('s_'+p+'_'+k).textContent='失败：'+e.message}}
