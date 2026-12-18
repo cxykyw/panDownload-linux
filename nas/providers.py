@@ -54,9 +54,11 @@ def _quark_uc_headers(provider, cred):
 def _quark_or_uc(provider, share_id, passcode, parent, cred):
     base = 'https://pc-api.uc.cn' if provider == 'uc' else 'https://drive-pc.quark.cn'
     headers = _quark_uc_headers(provider, cred)
-    token = _post(base + '/1/clouddrive/share/sharepage/token', {'pwd_id': share_id, 'passcode': passcode or ''}, headers).get('data', {}).get('stoken', '')
-    if not token: raise ProviderError('未取得分享凭证')
-    query = {'pwd_id': share_id, 'stoken': token, 'pdir_fid': parent or '0', '_page': '1', '_size': '100', '_fetch_total': '1', 'ver': '2'}
+    # 上游实测：所有业务接口必须带 pr/fr 查询参数（夸克 pr=ucpro，UC pr=UCBrowser）
+    common_q = {'pr': 'UCBrowser' if provider == 'uc' else 'ucpro', 'fr': 'pc'}
+    token = _post(base + '/1/clouddrive/share/sharepage/token?' + urlencode(common_q), {'pwd_id': share_id, 'passcode': passcode or ''}, headers).get('data', {}).get('stoken', '')
+    if not token: raise ProviderError('未取得分享凭证（分享可能失效或提取码错误）')
+    query = dict(common_q, pwd_id=share_id, stoken=token, pdir_fid=parent or '0', _page='1', _size='100', _fetch_total='1', ver='2')
     detail_url = base + ('/1/clouddrive/share/sharepage/v2/detail' if provider == 'uc' else '/1/clouddrive/share/sharepage/detail')
     if provider == 'uc': data = _post(detail_url + '?' + urlencode(query), query, headers)
     else: data = _get(detail_url, query, headers)
@@ -103,7 +105,8 @@ def get_direct(provider, entry, credentials):
         cred = credentials.get(provider,{})
         headers = _quark_uc_headers(provider, cred)
         body = {'fids': [entry['fid']], 'fids_token': [entry.get('token','')], 'pwd_id': entry['share_id'], 'stoken': entry.get('stoken','')}
-        data = _post(base + '/1/clouddrive/file/download', body, headers)
+        pr = 'UCBrowser' if provider == 'uc' else 'ucpro'
+        data = _post(base + '/1/clouddrive/file/download?' + urlencode({'pr': pr, 'fr': 'pc'}), body, headers)
         # 下载头与取链头同族（UA+Cookie），CDN 校验客户端身份一致性
         dl_headers = {'User-Agent': headers['User-Agent']}
         if cred.get('cookie',''): dl_headers['Cookie'] = cred['cookie']

@@ -287,6 +287,29 @@ class Handler(BaseHTTPRequestHandler):
         provider=body.get('provider') or 'auto'; provider=provider_for(url) if provider == 'auto' else provider
         if provider in CONFIG.get('providers', {}) and not CONFIG['providers'][provider].get('enabled', True):
             self.send_json({'error':'provider disabled','provider':provider}, 409); return
+        # 贴的是网盘分享链接 → 自动走取链流程，不当直链下载
+        if provider in ('quark','uc','aliyun','xunlei'):
+            share = parse_share(url)
+            if not share.get('share_id'):
+                self.send_json({'error':'未能从链接识别出分享 ID，请检查链接'},400); return
+            try:
+                entries = list_share(provider, share['share_id'], share.get('passcode',''), share.get('start_fid','0'), CONFIG.get('credentials', {}))
+            except ProviderError as e:
+                self.send_json({'error': str(e)}, 502); return
+            files = [e for e in entries if not e.get('is_dir')]
+            if not files:
+                dirs = [e for e in entries if e.get('is_dir')]
+                self.send_json({'error':'分享根目录下没有文件' + ('，有 %d 个子文件夹，请在页面"网盘分享下载"里浏览选择' % len(dirs) if dirs else '')},422); return
+            created = []; now = time.time()
+            for e in files:
+                dest = safe_name(e.get('name') or 'download.bin')
+                try: dl_url, dl_headers = get_direct(provider, e, CONFIG.get('credentials', {}))
+                except ProviderError as ex:
+                    self.send_json({'error':'文件「%s」取直链失败：%s' % (e.get('name',''), ex)},502); return
+                tid = uuid.uuid4().hex
+                MANAGER.add((tid, dest, provider, dl_url, os.path.join(DOWNLOAD_DIR, dest), 0, 0, 'queued', '', json.dumps(dl_headers), now, now))
+                created.append({'id': tid, 'name': dest})
+            self.send_json({'queued': len(created), 'tasks': created}, 201); return
         tid=uuid.uuid4().hex; path=os.path.join(DOWNLOAD_DIR,name); now=time.time()
         MANAGER.add((tid,name,provider,url,path,0,0,'queued','','{}',now,now)); self.send_json({'id':tid,'status':'queued'},201)
 
