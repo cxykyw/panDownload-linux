@@ -1,4 +1,4 @@
-import json
+import json, os
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -41,21 +41,80 @@ def _entry(item):
 
 UA_QUARK = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch'
 UA_UC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36 Channel/ucpan_other_ch'
+# 上游 PanClientProfile.Query：客户端身份校验看一整组特征（UA/Channel/版本号/查询参数 sys,ve/Sec-Fetch-*），
+# 缺版本号的请求会被降级成游客身份 → 直链配额低、易 412
+QUARK_QUERY = {'pr': 'ucpro', 'fr': 'pc', 'sys': 'win32', 've': '3.14.2'}
+UC_QUERY = {'pr': 'UCBrowser', 'fr': 'pc', 'sys': 'win32', 've': '2.5.20'}
 
 def _quark_uc_headers(provider, cred):
+    """完整客户端头（对齐上游 PanClientProfile.CommonHeaders）。"""
     if provider == 'uc':
-        headers = {'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn', 'User-Agent': UA_UC}
+        h = {'User-Agent': UA_UC, 'Referer': 'https://drive.uc.cn/', 'Origin': 'https://drive.uc.cn',
+             'Sec-Ch-Ua': '"Not=A?Brand";v="99", "Chromium";v="100", "Google Chrome";v="100"'}
     else:
-        headers = {'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn', 'User-Agent': UA_QUARK}
+        h = {'User-Agent': UA_QUARK, 'Referer': 'https://pan.quark.cn/', 'Origin': 'https://pan.quark.cn'}
+    h.update({'Accept': 'application/json, text/plain, */*', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+              'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'same-site'})
     cookie = cred.get('cookie','')
-    if cookie: headers['Cookie'] = cookie
-    return headers
+    if cookie: h['Cookie'] = cookie
+    return h
+
+def _download_query(provider, extra=()):
+    """上游 DownloadQuery：全量 Query 参数 + 覆盖项（None 表示删除）。"""
+    d = dict(UC_QUERY if provider == 'uc' else QUARK_QUERY)
+    for i in range(0, len(extra), 2):
+        if extra[i+1] is None: d.pop(extra[i], None)
+        else: d[extra[i]] = extra[i+1]
+    return d
+
+def refresh_puus(provider, credentials, cfg_path=None):
+    """上游 412 解法：摘掉 __puus 请求 config 接口，服务端重新签发新 __puus。
+    成功返回 True 并把新 Cookie 写回 credentials + 配置文件。"""
+    cred = credentials.get(provider, {})
+    cookie = cred.get('cookie', '')
+    if not cookie: return False
+    pairs = {}
+    for part in cookie.split(';'):
+        if '=' in part:
+            k, v = part.split('=', 1)
+            pairs[k.strip()] = v.strip()
+    if provider not in ('quark', 'uc') or not pairs.get('__pus'): return False
+    stripped = '; '.join('%s=%s' % (k, v) for k, v in pairs.items() if k != '__puus')
+    base = 'https://pc-api.uc.cn' if provider == 'uc' else 'https://drive-pc.quark.cn'
+    cfg_url = base + '/1/clouddrive/config?' + urlencode(_download_query(provider))
+    h = _quark_uc_headers(provider, cred)
+    h['Cookie'] = stripped
+    try:
+        req = Request(cfg_url, headers=h, method='GET')
+        with urlopen(req, timeout=20) as r:
+            fresh_pairs = {}
+            for sc in (r.headers.get_all('Set-Cookie') or []):
+                kv = sc.split(';')[0]
+                if '=' in kv:
+                    k, v = kv.split('=', 1)
+                    fresh_pairs[k.strip()] = v.strip()
+    except (HTTPError, URLError, OSError): return False
+    new_puus = fresh_pairs.get('__puus')
+    if not new_puus: return False
+    pairs['__puus'] = new_puus
+    if fresh_pairs.get('__pus'): pairs['__pus'] = fresh_pairs['__pus']
+    new_cookie = '; '.join('%s=%s' % (k, v) for k, v in pairs.items())
+    cred['cookie'] = new_cookie
+    if cfg_path:
+        try:
+            with open(cfg_path, encoding='utf-8') as f: conf = json.load(f)
+            conf.setdefault('credentials', {}).setdefault(provider, {})['cookie'] = new_cookie
+            tmp = cfg_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f: json.dump(conf, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, cfg_path)
+        except (OSError, ValueError): pass
+    return True
 
 def _quark_or_uc(provider, share_id, passcode, parent, cred):
     base = 'https://pc-api.uc.cn' if provider == 'uc' else 'https://drive-pc.quark.cn'
     headers = _quark_uc_headers(provider, cred)
     # 上游实测：所有业务接口必须带 pr/fr 查询参数（夸克 pr=ucpro，UC pr=UCBrowser）
-    common_q = {'pr': 'UCBrowser' if provider == 'uc' else 'ucpro', 'fr': 'pc'}
+    common_q = _download_query(provider)
     token = _post(base + '/1/clouddrive/share/sharepage/token?' + urlencode(common_q), {'pwd_id': share_id, 'passcode': passcode or ''}, headers).get('data', {}).get('stoken', '')
     if not token: raise ProviderError('未取得分享凭证（分享可能失效或提取码错误）')
     query = dict(common_q, pwd_id=share_id, stoken=token, pdir_fid=parent or '0', _page='1', _size='100', _fetch_total='1', ver='2')
@@ -105,11 +164,9 @@ def get_direct(provider, entry, credentials):
         cred = credentials.get(provider,{})
         headers = _quark_uc_headers(provider, cred)
         body = {'fids': [entry['fid']], 'fids_token': [entry.get('token','')], 'pwd_id': entry['share_id'], 'stoken': entry.get('stoken','')}
-        pr = 'UCBrowser' if provider == 'uc' else 'ucpro'
-        data = _post(base + '/1/clouddrive/file/download?' + urlencode({'pr': pr, 'fr': 'pc'}), body, headers)
-        # 下载头与取链头同族（UA+Cookie），CDN 校验客户端身份一致性
-        dl_headers = {'User-Agent': headers['User-Agent']}
-        if cred.get('cookie',''): dl_headers['Cookie'] = cred['cookie']
+        data = _post(base + '/1/clouddrive/file/download?' + urlencode(_download_query(provider, ('entry', 'ft'))), body, headers)
+        # 下载头与取链头完全同族（完整客户端头），CDN 校验取链/下载身份一致性
+        dl_headers = {k: v for k, v in headers.items() if k != 'Content-Type'}
         values = _items(data, ('download_url','urls','list','items'))
         if isinstance(data.get('data'), dict) and data['data'].get('download_url'):
             return data['data']['download_url'], dl_headers
@@ -137,3 +194,50 @@ def get_direct(provider, entry, credentials):
         if url: return url, {}
         raise ProviderError('未取得迅雷分享直链')
     raise ProviderError('不支持的 provider: %s' % provider)
+
+def account_status(provider, credentials):
+    """上游登录页数据源：登录态、昵称、容量。四家分别按各自接口。"""
+    cred = credentials.get(provider, {})
+    try:
+        if provider == 'quark':
+            h = _quark_uc_headers('quark', cred)
+            url = 'https://pan.quark.cn/account/info?fr=pc&platform=pc'
+            with urlopen(Request(url, headers=h), timeout=15) as r:
+                data = json.loads(r.read().decode()).get('data') or {}
+            if not data.get('nickname'): return {'logged_in': False}
+            cap = _quark_capacity(cred)
+            return {'logged_in': True, 'name': data.get('nickname',''), 'avatar': data.get('avatarUri',''), 'total': cap[0], 'used': cap[1]}
+        if provider == 'uc':
+            h = _quark_uc_headers('uc', cred)
+            with urlopen(Request('https://drive.uc.cn/account/info?fr=pc&platform=pc', headers=h), timeout=15) as r:
+                data = json.loads(r.read().decode()).get('data') or {}
+            if not data: return {'logged_in': False}
+            return {'logged_in': True, 'name': data.get('nickname','') or '已登录', 'avatar': data.get('avatarUri',''), 'total': 0, 'used': 0}
+        if provider == 'aliyun':
+            token = cred.get('access_token','')
+            if not token: return {'logged_in': False}
+            with urlopen(Request('https://api.aliyundrive.com/v2/user/get', headers={'Authorization': 'Bearer '+token}), timeout=15) as r:
+                data = json.loads(r.read().decode())
+            return {'logged_in': True, 'name': data.get('name',''), 'avatar': data.get('avatar',''), 'total': 0, 'used': 0}
+        if provider == 'xunlei':
+            token = cred.get('pan_token','')
+            if not token: return {'logged_in': False}
+            h = {'Authorization': 'Bearer ' + token}
+            params = {'device_id': cred.get('device_id',''), 'client_id': 'Xqp0kJBXWhwaTpB6'}
+            with urlopen(Request('https://api-pan.xunlei.com/drive/v1/about?' + urlencode(params), headers=h), timeout=15) as r:
+                data = json.loads(r.read().decode())
+            user = (data.get('user') or {})
+            return {'logged_in': bool(user), 'name': user.get('name',''), 'avatar': user.get('avatar_url',''), 'total': 0, 'used': 0}
+    except (HTTPError, URLError, OSError, ValueError):
+        return {'logged_in': False}
+    return {'logged_in': False}
+
+def _quark_capacity(cred):
+    try:
+        h = _quark_uc_headers('quark', cred)
+        with urlopen(Request('https://drive-pc.quark.cn/1/clouder/member?pr=ucpro&fr=pc'.replace('clouder','clouddrive'), headers=h), timeout=15) as r:
+            data = (json.loads(r.read().decode()).get('data') or {})
+        total = int(data.get('total_capacity') or 0); used = int(data.get('use_capacity') or 0)
+        return (total, used)
+    except (HTTPError, URLError, OSError, ValueError):
+        return (0, 0)

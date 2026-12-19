@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from providers import ProviderError, list_share, get_direct
+from providers import ProviderError, list_share, get_direct, account_status, refresh_puus
 
 DATA_DIR = os.environ.get('DATA_DIR', '/data')
 DOWNLOAD_DIR = os.environ.get('DOWNLOAD_DIR', '/downloads')
@@ -24,14 +24,15 @@ DEFAULT_CREDENTIALS = {
     'quark': {'cookie': ''}, 'uc': {'cookie': ''},
     'aliyun': {'refresh_token': '', 'access_token': '', 'device_id': '', 'device_private_key': ''},
     'xunlei': {'pan_token': '', 'captcha_token': '', 'device_id': ''}}
-DEFAULT_CONFIG = {'max_concurrent': 1, 'download_dir': DOWNLOAD_DIR, 'providers': {
+DEFAULT_CONFIG = {'max_concurrent': 1, 'max_total_speed': 0, 'provider_concurrency': {
+    'quark': 256, 'uc': 256, 'aliyun': 64, 'xunlei': 16}, 'download_dir': DOWNLOAD_DIR, 'providers': {
     'quark': {'enabled': True}, 'uc': {'enabled': True},
     'aliyun': {'enabled': True}, 'xunlei': {'enabled': True}}, 'credentials': DEFAULT_CREDENTIALS}
 
 def merge_config(value):
     result = json.loads(json.dumps(DEFAULT_CONFIG))
     if not isinstance(value, dict): return result
-    for key in ('max_concurrent', 'download_dir'):
+    for key in ('max_concurrent', 'max_total_speed', 'provider_concurrency', 'download_dir'):
         if key in value: result[key] = value[key]
     if isinstance(value.get('providers'), dict):
         for provider, fields in value['providers'].items():
@@ -114,13 +115,33 @@ def parse_share(value):
             'start_fid': fids[-1] if fids else '0', 'kouling': kouling.group(1) if kouling else '',
             'is_kouling': bool(kouling and not share_id), 'raw_url': raw}
 
+def _cookie_header(config, provider):
+    cred = config.get('credentials', {}).get(provider, {})
+    return {'Cookie': cred['cookie']} if cred.get('cookie') else {}
+
 DL_SPEED = {}  # tid -> 引擎侧实测字节/秒（EMA 平滑）
+PAUSED = set()  # tid 暂停集合（分片 worker 检查）
+CONN_COUNT = {}  # tid -> 活跃连接数
 
 def task_json(row):
     d = dict(row); d['percent'] = round(d['done'] * 100 / d['size'], 1) if d['size'] else 0
     if d['status'] != 'downloading': DL_SPEED.pop(d['id'], None)
     d['speed'] = int(DL_SPEED.get(d['id'], 0))
+    d['paused'] = d['id'] in PAUSED
+    d['conns'] = CONN_COUNT.get(d['id'], 0)
     return d
+
+class TokenBucket:
+    """上游 GlobalRateLimiter 的等价物：全部分片共享一个令牌桶。"""
+    def __init__(self, rate):
+        self.rate = max(1, int(rate)); self.tokens = float(self.rate); self.last = time.monotonic(); self.lock = threading.Lock()
+    def acquire(self, n):
+        while True:
+            with self.lock:
+                now = time.monotonic(); self.tokens = min(self.rate, self.tokens + (now - self.last) * self.rate); self.last = now
+                if self.tokens >= n:
+                    self.tokens -= n; return
+            time.sleep(min(0.1, max(0.01, (n - self.tokens) / self.rate)))
 
 class DownloadManager:
     def __init__(self):
@@ -172,6 +193,7 @@ class DownloadManager:
             self.wake.wait(.25); self.wake.clear()
     def run(self, row, cancel_event):
         tid, path = row['id'], row['path']; part = path + '.part'; stfile = path + '.st.json'
+        provider = row['provider']
         with db() as c: c.execute("UPDATE tasks SET status='downloading',updated_at=? WHERE id=?", (time.time(), tid))
         try:
             dl_headers = {}
@@ -179,7 +201,8 @@ class DownloadManager:
             except (KeyError, ValueError, TypeError): dl_headers = {}
             # ① 探测：总长与 Range 支持（Range 探测失败退回单流）
             total, ranged = 0, False
-            for attempt in range(3):
+            last_probe_err = None
+            for attempt in range(4):
                 try:
                     req = Request(row['url'], headers={**dl_headers, 'Range': 'bytes=0-0'}, method='GET')
                     with urlopen(req, timeout=60) as r:
@@ -190,9 +213,31 @@ class DownloadManager:
                         else:
                             total = int(r.headers.get('Content-Length','0') or 0)
                     break
-                except (HTTPError, URLError, TimeoutError, OSError) as e:
-                    if attempt == 2: raise RuntimeError('探测下载地址失败: %s' % str(e)[:200])
+                except HTTPError as e:
+                    last_probe_err = 'HTTP %s' % e.code
+                    if e.code == 412:
+                        # __puus 过期 → 静默续期；链本身过期 → 重新取链
+                        from providers import refresh_puus
+                        refreshed = refresh_puus(provider, CONFIG.get('credentials', {}), CONFIG_FILE)
+                        dl_headers.update(_cookie_header(CONFIG, provider))
+                        link_ctx2 = {}
+                        try:
+                            stored = json.loads(str(row['request_headers'] or '{}'))
+                            link_ctx2 = stored.get('_entry') or {}
+                        except (ValueError, TypeError): pass
+                        if link_ctx2:
+                            try:
+                                new_url, new_h = get_direct(link_ctx2.get('provider', provider), link_ctx2, CONFIG.get('credentials', {}))
+                                row = dict(row); row['url'] = new_url
+                                dl_headers = new_h or dl_headers
+                                last_probe_err = None
+                            except ProviderError: pass
+                    time.sleep(1 + attempt)
+                except (URLError, TimeoutError, OSError) as e:
+                    last_probe_err = str(e)[:200]
                     time.sleep(0.5 * (2 ** attempt))
+            else:
+                if last_probe_err: raise RuntimeError('探测下载地址失败: %s' % last_probe_err)
             # ② 多连接分片（>=32MB 且支持 Range 时启用，绕开单连接限速）
             if ranged and total >= 32 * 1024 * 1024:
                 self.run_chunked(row, cancel_event, dl_headers, total, part, stfile, tid)
@@ -237,6 +282,7 @@ class DownloadManager:
         except Exception as e:
             with db() as c: c.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (str(e)[:500], time.time(), tid))
         finally:
+            CONN_COUNT.pop(tid, None); PAUSED.discard(tid)
             with self.lock: self.active.pop(tid, None)
 
     def run_chunked(self, row, cancel_event, dl_headers, total, part, stfile, tid):
@@ -249,7 +295,8 @@ class DownloadManager:
         """
         path = row['path']
         provider = row['provider']
-        NC = {'quark': 256, 'uc': 256, 'aliyun': 64, 'xunlei': 16}.get(provider, 64)
+        default_nc = {'quark': 256, 'uc': 256, 'aliyun': 64, 'xunlei': 16}.get(provider, 64)
+        NC = max(2, min(512, int((CONFIG.get('provider_concurrency') or {}).get(provider) or default_nc)))
         url_box = {'url': row['url']}
         link_ctx = {}
         try:
@@ -257,6 +304,8 @@ class DownloadManager:
             link_ctx = stored.get('_entry') or {}
             dl_headers = {k: v for k, v in stored.items() if k != '_entry'}
         except (KeyError, ValueError, TypeError): pass
+        rate = int(CONFIG.get('max_total_speed') or 0)
+        limiter = TokenBucket(rate) if rate > 0 else None
         # 固定 16MB 段表（与 NC 解耦）
         SEG = 16 * 1024 * 1024
         nseg = (total + SEG - 1) // SEG
@@ -300,6 +349,8 @@ class DownloadManager:
                 seg_end = end
                 retry = 0
                 while pos <= seg_end and not cancel_event.is_set():
+                    while PAUSED.__contains__(tid) and not cancel_event.is_set():
+                        time.sleep(0.5)
                     try:
                         req = Request(url_box['url'], headers={**dl_headers, 'Range': 'bytes=%d-%d' % (pos, seg_end)}, method='GET')
                         with urlopen(req, timeout=60) as r:
@@ -310,7 +361,27 @@ class DownloadManager:
                                 if not b: break
                                 os.pwrite(fd, b, pos); pos += len(b); counters[idx] = pos - start
                                 retry = 0; fail_streak[0] = 0
+                                if limiter: limiter.acquire(len(b))
                     except InterruptedError: raise
+                    except HTTPError as e:
+                        if e.code == 412:
+                            # 上游 412 解法：__puus 静默续期 → 更新 Cookie → 就地重试
+                            from providers import refresh_puus
+                            if refresh_puus(provider, CONFIG.get('credentials', {}), CONFIG_FILE):
+                                dl_headers.update(_cookie_header(CONFIG, provider))
+                                with db() as c:
+                                    row = c.execute('SELECT request_headers FROM tasks WHERE id=?', (tid,)).fetchone()
+                                    try: hh = json.loads(str(row[0] or '{}'))
+                                    except (ValueError, TypeError): hh = {}
+                                    hh.update(_cookie_header(CONFIG, provider))
+                                    c.execute("UPDATE tasks SET request_headers=? WHERE id=?", (json.dumps(hh), tid))
+                        retry += 1; fail_streak[0] += 1
+                        if retry > 8:
+                            errors.append('段%d: HTTP %s' % (idx, e.code))
+                            with seg_lock: seg_queue.append(idx)
+                            return
+                        time.sleep(min(0.5 * retry, 5))
+                        pos = start + counters[idx]
                     except (HTTPError, URLError, TimeoutError, OSError) as e:
                         retry += 1; fail_streak[0] += 1
                         if retry > 8:
@@ -320,6 +391,7 @@ class DownloadManager:
                         time.sleep(min(0.5 * retry, 5))
                         pos = start + counters[idx]
         threads = [threading.Thread(target=work, daemon=True) for _ in range(min(NC, max(1, len(seg_queue))))]
+        CONN_COUNT[tid] = len(threads)
         for t in threads: t.start()
         prev_done, prev_ts, ema = done, time.time(), 0.0
         peak = 0.0; low_since = None
@@ -382,6 +454,7 @@ class DownloadManager:
             DL_SPEED.pop(tid, None)
             with db() as c: c.execute("UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", (time.time(), tid))
         finally:
+            CONN_COUNT.pop(tid, None)
             if fd >= 0:
                 try: os.close(fd)
                 except OSError: pass
@@ -414,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
                 entries = list_share(q.get('provider',[''])[0], q.get('share_id',[''])[0], q.get('passcode',[''])[0], q.get('parent',['0'])[0], CONFIG.get('credentials', {}))
                 self.send_json({'items': entries}); return
             except ProviderError as e: self.send_json({'error': str(e)}, 502); return
+        if path == '/api/account':
+            self.send_json({k: account_status(k, CONFIG.get('credentials', {})) for k in ('quark','uc','aliyun','xunlei')}); return
         if path == '/api/tasks':
             with db() as c: rows=c.execute('SELECT * FROM tasks ORDER BY created_at DESC').fetchall()
             self.send_json([task_json(x) for x in rows]); return
@@ -433,6 +508,12 @@ class Handler(BaseHTTPRequestHandler):
                 MANAGER.add((tid, name, provider, url, dest, 0, 0, 'queued', '', json.dumps(dl_headers), now, now))
                 self.send_json({'id': tid, 'status': 'queued'}, 201); return
             except ProviderError as e: self.send_json({'error': str(e)}, 502); return
+        if path.startswith('/api/tasks/') and path.endswith('/pause'):
+            tid = path.split('/')[3]; PAUSED.add(tid)
+            self.send_json({'id': tid, 'paused': True}); return
+        if path.startswith('/api/tasks/') and path.endswith('/resume'):
+            tid = path.split('/')[3]; PAUSED.discard(tid); self.wake.set()
+            self.send_json({'id': tid, 'paused': False}); return
         if path.startswith('/api/tasks/') and path.endswith('/cancel'):
             tid = path.split('/')[3]
             self.send_json({'id': tid, 'cancelled': MANAGER.cancel(tid)}); return
@@ -445,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'error':'task already completed'},409); return
                 # cancelled/failed 重新排队：分片 sidecar 保留，续传已下部分
                 c.execute("UPDATE tasks SET status='queued',error='',updated_at=? WHERE id=?", (time.time(), tid))
-            self.wake.set()
+            MANAGER.wake.set()
             self.send_json({'id': tid, 'requeued': True}); return
         if path == '/api/config':
             try: value = json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))

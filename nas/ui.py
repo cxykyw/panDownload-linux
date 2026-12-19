@@ -15,6 +15,7 @@ td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}
 .muted{color:#8892a6;font-size:12px}
 .cred input{width:220px}
 .err{color:#d64541}
+.ok{color:#2a9d5c}
 </style>
 <h1>鸽子下载 · NAS版</h1>
 
@@ -35,6 +36,18 @@ td,th{padding:9px;border-bottom:1px solid #edf0f5;text-align:left}
 
 <section><h3>任务列表</h3>
 <table><thead><tr><th>文件</th><th>网盘</th><th>进度</th><th>状态</th><th>错误</th><th>操作</th></tr></thead><tbody id=t></tbody></table>
+
+<section><h3>网盘账号</h3><div class=muted>登录后可浏览自己的网盘；登录失效可以重存 Cookie。凭证只保存在本机。</div>
+<table><thead><tr><th>网盘</th><th>状态</th><th>账号</th><th>容量</th></tr></thead><tbody id=acct></tbody></table>
+<section><h3>下载设置</h3>
+<div><b>并发连接数</b> <span class=muted>(夸克/UC 按连接限速，加连接线性提速；阿里 64 封顶、迅雷 16 上限)</span></div>
+<div>
+ 夸克 <input id=set_quark style="width:70px" value="256">
+ UC <input id=set_uc style="width:70px" value="256">
+ 阿里 <input id=set_aliyun style="width:70px" value="64">
+ 迅雷 <input id=set_xunlei style="width:70px" value="16">
+</div>
+<div><b>全局限速</b> <span class=muted>(MB/s，0 = 不限速吃满带宽)</span> <input id=set_speed style="width:80px" value="0"> <button onclick="saveSettings()">保存设置</button> <span id=s_settings class=muted></span></div>
 </section>
 
 <section><h3>网盘凭证配置</h3>
@@ -95,12 +108,15 @@ async function downloadSelected(){
 }
 async function load(){let a=await j('/api/tasks');
  function fs(n){if(!n)return'';return n>=1048576?(n/1048576).toFixed(1)+' MB/s':(n/1024).toFixed(0)+' KB/s'}
- t.innerHTML=a.map(x=>'<tr><td>'+x.name+'</td><td>'+x.provider+'</td><td><div class=bar><i style="width:'+x.percent+'%"></i></div>'+x.percent+'%'+(x.speed?' <span class=muted>'+fs(x.speed)+'</span>':'')+'</td><td>'+x.status+'</td><td>'+(x.error||'')+'</td><td>'
-  +(x.status==='downloading'||x.status==='queued'?'<button class=gray onclick="cancelTask(\\''+x.id+'\\')">取消</button> ':'')
+ t.innerHTML=a.map(x=>'<tr><td>'+x.name+'</td><td>'+x.provider+(x.conns?' <span class=muted>'+x.conns+'连接</span>':'')+'</td><td><div class=bar><i style="width:'+x.percent+'%"></i></div>'+x.percent+'%'+(x.speed?' <span class=muted>'+fs(x.speed)+'</span>':'')+'</td><td>'+(x.paused?'已暂停':x.status)+'</td><td>'+(x.error||'')+'</td><td>'
+  +(x.status==='downloading'?(x.paused?'<button class=green onclick="resumeTask(\''+x.id+'\')">继续</button> ':'<button class=gray onclick="pauseTask(\''+x.id+'\')">暂停</button> '):'')
+  +(x.status==='downloading'||x.status==='queued'?'<button class=gray onclick="cancelTask(\''+x.id+'\')">取消</button> ':'')
   +(x.status==='cancelled'||x.status==='failed'?'<button class=green onclick="retryTask(\\''+x.id+'\\')">重试</button> ':'')
   +'<button class=red onclick="deleteTask(\\''+x.id+'\\')">删除</button></td></tr>').join('')}
 async function cancelTask(id){await fetch('/api/tasks/'+id+'/cancel',{method:'POST'});load()}
 async function retryTask(id){await fetch('/api/tasks/'+id+'/retry',{method:'POST'});load()}
+async function pauseTask(id){await fetch('/api/tasks/'+id+'/pause',{method:'POST'});load()}
+async function resumeTask(id){await fetch('/api/tasks/'+id+'/resume',{method:'POST'});load()}
 async function deleteTask(id){await fetch('/api/tasks/'+id,{method:'DELETE'});load()}
 f.onsubmit=async e=>{
  e.preventDefault();
@@ -121,7 +137,22 @@ async function saveCred(p,k){let v=document.getElementById('c_'+p+'_'+k).value;
 async function saveCred2(p,keys){let cred={};keys.forEach(k=>cred[k]=document.getElementById('c_'+p+'_'+k).value);
  try{await j('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({credentials:JSON.parse(JSON.stringify({[p]:cred}))})});
   document.getElementById('s_'+p).textContent='已保存'}catch(e){document.getElementById('s_'+p).textContent='失败：'+e.message}}
+async function saveSettings(){
+ try{
+  let pc = {quark:parseInt(set_quark.value)||256, uc:parseInt(set_uc.value)||256, aliyun:parseInt(set_aliyun.value)||64, xunlei:parseInt(set_xunlei.value)||16};
+  let mb = parseFloat(set_speed.value)||0;
+  await j('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({provider_concurrency:pc, max_total_speed:Math.round(mb*1048576)})});
+  document.getElementById('s_settings').textContent='已保存';
+ }catch(e){document.getElementById('s_settings').textContent='失败：'+e.message}}
+async function loadSettings(){try{let c=await j('/api/config');
+ let pc=c.provider_concurrency||{}; if(pc.quark)set_quark.value=pc.quark; if(pc.uc)set_uc.value=pc.uc; if(pc.aliyun)set_aliyun.value=pc.aliyun; if(pc.xunlei)set_xunlei.value=pc.xunlei;
+ set_speed.value=((c.max_total_speed||0)/1048576).toFixed(1);}catch(e){}}
 async function loadCreds(){try{let c=await j('/api/config');let cr=c.credentials||{};
- for(let p in cr)for(let k in cr[p]){let el=document.getElementById('c_'+p+'_'+k);if(el&&cr[p][k])el.placeholder='已保存：'+cr[p][k]}}catch(e){}}
-load();loadCreds();setInterval(load,1500)
+ for(let p in cr)for(let k in cr[p]){let el=document.getElementById('c_'+p+'_'+k);if(el&&cr[p][k])el.placeholder='已保存：'+cr[p][k]}
+ try{let a=await j('/api/account');
+  acct.innerHTML=['quark','uc','aliyun','xunlei'].map(k=>{let s=a[k]||{logged_in:false};
+   let cap=(s.total?'，已用 '+(s.used/1073741824).toFixed(2)+' / '+(s.total/1073741824).toFixed(2)+' GB':'');
+   return '<tr><td>'+({'quark':'夸克网盘','uc':'UC网盘','aliyun':'阿里云盘','xunlei':'迅雷云盘'})[k]+'</td><td>'+(s.logged_in?'<span class=ok>已登录</span>':'<span class=muted>未登录</span>')+'</td><td>'+(s.name||'-')+'</td><td class=muted>'+cap+'</td></tr>'}).join('');
+ }catch(e){}}catch(e){}}
+load();loadCreds();loadSettings();setInterval(load,1500)
 </script>'''
